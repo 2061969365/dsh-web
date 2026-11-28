@@ -1,4 +1,5 @@
 .credentials.yaml
+dsh-pocket/
 .env
 .env.*
 .npmrc
