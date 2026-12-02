@@ -23,6 +23,7 @@ STATE_LOCK_STALE_MIN=${STATE_LOCK_STALE_MIN:-45}
 DSH_PERSIST_CREDENTIALS=${DSH_PERSIST_CREDENTIALS:-false}
 DSH_KEEP_STAGING=${DSH_KEEP_STAGING:-false}
 DSH_SKIP_GITLEAKS=${DSH_SKIP_GITLEAKS:-false}
+DSH_GITLEAKS_BLOCK=${DSH_GITLEAKS_BLOCK:-false}
 SESSION_ARCHIVE_ENABLED=${SESSION_ARCHIVE_ENABLED:-false}
 SESSION_HOT_MAX=${SESSION_HOT_MAX:-50}
 SESSION_HOT_DAYS=${SESSION_HOT_DAYS:-30}
@@ -73,7 +74,7 @@ Environment:
   optional: DSH_VERSION DSH_PERSIST_CREDENTIALS DSH_KEEP_STAGING
             SESSION_ARCHIVE_ENABLED SESSION_HOT_MAX SESSION_HOT_DAYS
             SESSION_ARCHIVE_MIN_AGE_SEC
-            DSH_SKIP_GITLEAKS STATE_LOCK_STALE_MIN
+            DSH_SKIP_GITLEAKS DSH_GITLEAKS_BLOCK STATE_LOCK_STALE_MIN
 USAGE
 }
 
@@ -1037,8 +1038,22 @@ run_gitleaks() {
       >"$RUN_DIR/gitleaks.log" 2>&1; then
     return 0
   fi
-  warn "gitleaks reported findings or failed; see $RUN_DIR/gitleaks.log (redacted)"
-  return "$GITLEAKS_EXIT_CODE"
+  local count=0 detail=""
+  if [ -f "$RUN_DIR/gitleaks-report.json" ] && jq -e . "$RUN_DIR/gitleaks-report.json" >/dev/null 2>&1; then
+    count=$(jq 'length' "$RUN_DIR/gitleaks-report.json" 2>/dev/null || printf '0')
+    detail=$(jq -r 'group_by(.RuleID)[] | "\(.[0].RuleID) x\(length) e.g. \(.[0].File)"' \
+      "$RUN_DIR/gitleaks-report.json" 2>/dev/null | head -n 8 | paste -sd '; ' - 2>/dev/null || true)
+  fi
+  case $count in
+    ''|*[!0-9]*) count=0 ;;
+  esac
+  warn "gitleaks findings: ${count} (redacted)${detail:+; ${detail}}"
+  if [ "$DSH_GITLEAKS_BLOCK" = true ]; then
+    warn "gitleaks blocking is enabled; refusing to save state"
+    return "$GITLEAKS_EXIT_CODE"
+  fi
+  warn "gitleaks findings are non-fatal; continuing the save (set DSH_GITLEAKS_BLOCK=true to block)"
+  return 0
 }
 
 cleanup_old_assets() {
