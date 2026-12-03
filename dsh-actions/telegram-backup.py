@@ -347,7 +347,6 @@ async def download_file_parallel(client, message, path, workers):
                                 request_size=PART_SIZE,
                                 file_size=size,
                                 dc_id=dc_id,
-                                msg_data=(message.chat_id, message.id),
                             ):
                                 if not chunk:
                                     break
