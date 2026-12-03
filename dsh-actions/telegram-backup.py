@@ -404,6 +404,22 @@ async def cmd_upload(args):
             pass
 
 
+async def cmd_diag(_args):
+    client, bot_token = make_client()
+    try:
+        await connect(client, bot_token)
+        session = client.session
+        log(f"dc_id={session.dc_id} server={session.server_address}:{session.port}")
+        me = await client.get_me()
+        log(f"bot_id={me.id} username=@{getattr(me, 'username', None)}")
+        return 0
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
 async def cmd_probe(_args):
     client, bot_token = make_client()
     try:
@@ -618,6 +634,8 @@ def build_parser():
 
     probe = sub.add_parser("probe")
 
+    sub.add_parser("diag")
+
     sub.add_parser("chat-id")
 
     resolve = sub.add_parser("resolve")
@@ -644,6 +662,7 @@ def main():
     commands = {
         "upload": cmd_upload,
         "probe": cmd_probe,
+        "diag": cmd_diag,
         "chat-id": cmd_chat_id,
         "resolve": cmd_resolve,
         "send-test": cmd_send_test,

@@ -4,12 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "probe, chat-id, send_test, resolve, or snapshot"
+        description: "probe, diag, chat-id, send_test, resolve, or snapshot"
         required: true
         default: probe
         type: choice
         options:
           - probe
+          - diag
           - chat-id
           - send_test
           - resolve
@@ -58,6 +59,20 @@ jobs:
           case "$MODE" in
             probe)
               "$PY" dsh-actions/telegram-backup.py probe
+              ;;
+            diag)
+              "$PY" dsh-actions/telegram-backup.py diag
+              echo "runner location:"
+              curl -s --max-time 20 https://ipinfo.io/json || true
+              echo ""
+              echo "cloudflare download:"
+              curl -s -o /dev/null -w 'bytes_per_s=%{speed_download} time=%{time_total}\n' \
+                'https://speed.cloudflare.com/__down?bytes=50000000' || true
+              dd if=/dev/zero of="$RUNNER_TEMP/up.bin" bs=1M count=50 status=none
+              echo "cloudflare upload:"
+              curl -s -o /dev/null -w 'bytes_per_s=%{speed_upload} time=%{time_total}\n' \
+                -X POST --data-binary @"$RUNNER_TEMP/up.bin" \
+                'https://speed.cloudflare.com/__up' || true
               ;;
             chat-id)
               "$PY" dsh-actions/telegram-backup.py chat-id
