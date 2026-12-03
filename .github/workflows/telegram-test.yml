@@ -120,10 +120,24 @@ jobs:
                 gh release download dsh-state --repo "$STATE_REPO" --pattern "$name" --dir "$dl" --clobber
                 args+=(--part "$dl/$name")
               done
+              start=$(date +%s%N)
               "$PY" dsh-actions/telegram-backup.py upload \
                 --snapshot "$dl/state.json" \
                 --state "$RUNNER_TEMP/telegram-manual.json" \
                 --keep 2 --workers "${WORKERS:-4}" "${args[@]}"
+              end=$(date +%s%N)
+              total=$(jq '[.backups[0].files[].bytes] | add' "$RUNNER_TEMP/telegram-manual.json")
+              count=$(jq '.backups[0].files | length' "$RUNNER_TEMP/telegram-manual.json")
+              awk -v b="$total" -v n=$((end - start)) -v c="$count" \
+                'BEGIN{printf "snapshot upload: %d files, %.1f MiB in %.1f s = %.2f MiB/s\n", c, b/1048576, n/1e9, b/1048576/(n/1e9)}'
+              mkdir -p "$RUNNER_TEMP/roundtrip"
+              start=$(date +%s%N)
+              "$PY" dsh-actions/telegram-backup.py fetch \
+                --state "$RUNNER_TEMP/telegram-manual.json" --snapshot latest \
+                --out "$RUNNER_TEMP/roundtrip" --workers "${WORKERS:-4}"
+              end=$(date +%s%N)
+              awk -v b="$total" -v n=$((end - start)) -v c="$count" \
+                'BEGIN{printf "snapshot download: %d files, %.1f MiB in %.1f s = %.2f MiB/s\n", c, b/1048576, n/1e9, b/1048576/(n/1e9)}'
               ;;
             speed)
               "$PY" dsh-actions/telegram-backup.py speed --files 1 --size-mb 200 --workers "${WORKERS:-8}"
