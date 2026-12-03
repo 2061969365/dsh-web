@@ -498,27 +498,53 @@ async def cmd_upload(args):
         )
         total += size
 
-    client, bot_token = make_client()
-    sent_ids = []
+    tokens = all_bot_tokens()
+    clients = []
+    entities = []
+    sent_by_bot = {}
     try:
-        await connect(client, bot_token)
-        entity = await resolve_entity(client)
+        for token in tokens:
+            client, _ = make_client(token)
+            await connect(client, token)
+            entities.append(await resolve_entity(client))
+            clients.append(client)
+        entity = entities[0]
         chat = format_chat_id(entity)
         log(
             f"uploading snapshot {sid}: {len(files)} parts, {total} bytes "
-            f"to {chat} ({getattr(entity, 'title', None) or chat})"
+            f"to {chat} ({getattr(entity, 'title', None) or chat}) "
+            f"with {len(clients)} bot(s)"
         )
 
         count = len(files)
-        for index, item in enumerate(files, start=1):
-            caption = f"dsh-state {sid} {index}/{count}"
-            message = await upload_file_parallel(
-                client, entity, item["path"], caption, item["name"], args.workers
-            )
-            sent_ids.append(message.id)
-            item["message_id"] = message.id
+        for index, item in enumerate(files):
+            item["bot"] = index % len(clients)
+        sent_by_bot = {index: [] for index in range(len(clients))}
+
+        async def upload_group(bot_index):
+            for item in files:
+                if item["bot"] != bot_index:
+                    continue
+                position = files.index(item) + 1
+                caption = f"dsh-state {sid} {position}/{count}"
+                message = await upload_file_parallel(
+                    clients[bot_index],
+                    entities[bot_index],
+                    item["path"],
+                    caption,
+                    item["name"],
+                    args.workers,
+                )
+                sent_by_bot[bot_index].append(message.id)
+                item["message_id"] = message.id
+                log(
+                    f"sent {item['name']} as message {message.id} "
+                    f"via bot {bot_index}"
+                )
+
+        await asyncio.gather(*(upload_group(i) for i in range(len(clients))))
+        for item in files:
             del item["path"]
-            log(f"sent {item['name']} as message {message.id}")
 
         manifest = build_manifest(snapshot, sid, files)
         with tempfile.NamedTemporaryFile(
@@ -535,7 +561,7 @@ async def cmd_upload(args):
             manifest_name = f"dsh-telegram-{sid}.json"
             from telethon.tl.types import DocumentAttributeFilename
 
-            message = await client.send_file(
+            message = await clients[0].send_file(
                 entity,
                 manifest_path,
                 caption=f"dsh-state {sid} manifest",
@@ -543,7 +569,7 @@ async def cmd_upload(args):
                 attributes=[DocumentAttributeFilename(manifest_name)],
             )
             manifest_message_id = message.id
-            sent_ids.append(message.id)
+            sent_by_bot[0].append(message.id)
             log(f"sent manifest as message {message.id}")
         finally:
             try:
@@ -556,6 +582,7 @@ async def cmd_upload(args):
             "uploaded_at": now_iso(),
             "chat_id": chat,
             "manifest_message_id": manifest_message_id,
+            "manifest_bot": 0,
             "files": files,
         }
         backups = [b for b in backups if b.get("snapshot_id") != sid]
@@ -567,19 +594,28 @@ async def cmd_upload(args):
 
         removed = []
         for old in backups[args.keep :]:
-            ids = []
+            groups = {}
             if old.get("manifest_message_id"):
-                ids.append(old["manifest_message_id"])
+                groups.setdefault(old.get("manifest_bot", 0), []).append(
+                    old["manifest_message_id"]
+                )
             for item in old.get("files", []):
                 if item.get("message_id"):
-                    ids.append(item["message_id"])
-            if not ids:
+                    groups.setdefault(item.get("bot", 0), []).append(
+                        item["message_id"]
+                    )
+            if not groups:
                 removed.append(old.get("snapshot_id"))
                 continue
             try:
-                await client.delete_messages(entity, ids)
+                for bot_index, ids in groups.items():
+                    if bot_index >= len(clients):
+                        bot_index = 0
+                    await clients[bot_index].delete_messages(
+                        entities[bot_index], ids
+                    )
                 removed.append(old.get("snapshot_id"))
-                log(f"deleted old backup {old.get('snapshot_id')} ({len(ids)} messages)")
+                log(f"deleted old backup {old.get('snapshot_id')}")
             except Exception as exc:
                 log(
                     f"WARN: cannot delete old backup {old.get('snapshot_id')}: "
@@ -597,7 +633,7 @@ async def cmd_upload(args):
                     "ok": True,
                     "snapshot": sid,
                     "chat_id": chat,
-                    "messages": len(sent_ids),
+                    "messages": sum(len(ids) for ids in sent_by_bot.values()),
                     "deleted": len(removed),
                     "bytes": total,
                 }
@@ -610,10 +646,12 @@ async def cmd_upload(args):
         log(f"upload failed: {type(exc).__name__}: {exc}")
         if os.environ.get("DSH_DEBUG_LOG_TAIL") == "true":
             traceback.print_exc()
-        if sent_ids:
+        for bot_index, ids in sent_by_bot.items():
+            if not ids:
+                continue
             try:
-                await client.delete_messages(entity, sent_ids)
-                log(f"cleaned up {len(sent_ids)} partially sent messages")
+                await clients[bot_index].delete_messages(entities[bot_index], ids)
+                log(f"cleaned up {len(ids)} partially sent messages")
             except Exception as cleanup_exc:
                 log(
                     f"WARN: cannot clean up partial messages: "
@@ -621,10 +659,11 @@ async def cmd_upload(args):
                 )
         return 2
     finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        for client in clients:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
 
 
 async def cmd_bots(_args):
@@ -990,10 +1029,16 @@ async def cmd_fetch(args):
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    client, bot_token = make_client()
+    tokens = all_bot_tokens()
+    clients = []
+    entities = []
     try:
-        await connect(client, bot_token)
-        entity = await resolve_entity(client)
+        for token in tokens:
+            client, _ = make_client(token)
+            await connect(client, token)
+            entities.append(await resolve_entity(client))
+            clients.append(client)
+        groups = {}
         for item in entry.get("files", []):
             name = item.get("name")
             message_id = item.get("message_id")
@@ -1001,24 +1046,52 @@ async def cmd_fetch(args):
                 fail(4, "backup entry is missing file name or message id")
             if args.name and name not in args.name:
                 continue
-            message = await client.get_messages(entity, ids=message_id)
-            if message is None:
-                fail(4, f"message {message_id} not found for {name}")
-            path = out / name
-            await download_file_parallel(client, message, path, args.workers)
-            size = path.stat().st_size
-            digest = sha256_file(path)
-            if size != item.get("bytes"):
-                fail(4, f"size mismatch for {name}: {size} != {item.get('bytes')}")
-            if digest != item.get("sha256"):
-                fail(4, f"sha256 mismatch for {name}")
-            log(f"fetched {name} ({size} bytes, sha256 ok)")
+            bot_index = item.get("bot", 0)
+            if bot_index >= len(clients):
+                bot_index = 0
+            groups.setdefault(bot_index, []).append(item)
+        if not groups:
+            fail(4, "no matching files in backup entry")
+
+        async def fetch_group(bot_index):
+            for item in groups[bot_index]:
+                name = item["name"]
+                message_id = item["message_id"]
+                message = await clients[bot_index].get_messages(
+                    entities[bot_index], ids=message_id
+                )
+                if message is None:
+                    fail(4, f"message {message_id} not found for {name}")
+                path = out / name
+                await download_file_parallel(
+                    clients[bot_index], message, path, args.workers
+                )
+                size = path.stat().st_size
+                digest = sha256_file(path)
+                if size != item.get("bytes"):
+                    fail(
+                        4,
+                        f"size mismatch for {name}: {size} != {item.get('bytes')}",
+                    )
+                if digest != item.get("sha256"):
+                    fail(4, f"sha256 mismatch for {name}")
+                log(f"fetched {name} ({size} bytes, sha256 ok)")
+
+        await asyncio.gather(*(fetch_group(i) for i in groups))
+
         manifest_id = entry.get("manifest_message_id")
         if manifest_id:
-            manifest_message = await client.get_messages(entity, ids=manifest_id)
+            manifest_bot = entry.get("manifest_bot", 0)
+            if manifest_bot >= len(clients):
+                manifest_bot = 0
+            manifest_message = await clients[manifest_bot].get_messages(
+                entities[manifest_bot], ids=manifest_id
+            )
             if manifest_message is not None:
                 manifest_path = out / f"dsh-telegram-{entry.get('snapshot_id')}.json"
-                await client.download_media(manifest_message, file=str(manifest_path))
+                await clients[manifest_bot].download_media(
+                    manifest_message, file=str(manifest_path)
+                )
                 log(f"fetched manifest {manifest_path.name}")
         log(f"backup {entry.get('snapshot_id')} restored to {out}")
         return 0
@@ -1028,10 +1101,11 @@ async def cmd_fetch(args):
         log(f"fetch failed: {type(exc).__name__}: {exc}")
         return 2
     finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        for client in clients:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
 
 
 def build_parser():
