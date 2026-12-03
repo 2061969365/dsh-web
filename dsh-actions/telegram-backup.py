@@ -6,6 +6,7 @@ Secrets are read from the environment only:
 
 Modes:
   probe       list chats the bot can post to (helps find TELEGRAM_CHAT_ID)
+  chat-id     read recent updates through the Bot API to find the channel id
   resolve     resolve a private invite hash to a chat id (best effort)
   send-test   send a text message and an optional small file
   upload      upload snapshot parts + a manifest, then apply retention
@@ -407,7 +408,16 @@ async def cmd_probe(_args):
     client, bot_token = make_client()
     try:
         await connect(client, bot_token)
-        dialogs = await client.get_dialogs(limit=100)
+        try:
+            dialogs = await client.get_dialogs(limit=100)
+        except Exception as exc:
+            log(
+                "cannot list dialogs with a bot account "
+                f"({type(exc).__name__}); add the bot to the channel as an "
+                "admin and send a message there, then read the chat id from a "
+                "message link (https://t.me/c/<id>/<msg>)"
+            )
+            return 0
         if not dialogs:
             log(
                 "no dialogs found; add the bot to the channel as an admin, "
@@ -457,6 +467,46 @@ async def cmd_resolve(args):
             await client.disconnect()
         except Exception:
             pass
+
+
+async def cmd_chat_id(_args):
+    import urllib.error
+    import urllib.request
+
+    token = env("TELEGRAM_BOT_TOKEN")
+    url = f"https://api.telegram.org/bot{token}/getUpdates?limit=100&timeout=0"
+    try:
+        with urllib.request.urlopen(url, timeout=30) as response:
+            data = json.load(response)
+    except urllib.error.HTTPError as exc:
+        fail(2, f"Telegram Bot API HTTP {exc.code}")
+    except Exception as exc:
+        fail(2, f"Telegram Bot API request failed: {type(exc).__name__}")
+    if not data.get("ok"):
+        fail(2, "Telegram Bot API returned an error")
+    seen = set()
+    for update in data.get("result", []):
+        for key in (
+            "channel_post",
+            "message",
+            "edited_channel_post",
+            "edited_message",
+            "my_chat_member",
+            "chat_member",
+        ):
+            payload = update.get(key)
+            chat = payload.get("chat") if isinstance(payload, dict) else None
+            if not chat or chat.get("id") in seen:
+                continue
+            seen.add(chat["id"])
+            title = chat.get("title") or chat.get("username") or chat.get("first_name")
+            print(f"{chat['id']}\t{chat.get('type')}\t{title}")
+    if not seen:
+        log(
+            "no updates found; add the bot to the channel as an admin, post a "
+            "message there, then retry"
+        )
+    return 0
 
 
 async def cmd_send_test(args):
@@ -568,6 +618,8 @@ def build_parser():
 
     probe = sub.add_parser("probe")
 
+    sub.add_parser("chat-id")
+
     resolve = sub.add_parser("resolve")
     resolve.add_argument("--invite", required=True)
 
@@ -592,6 +644,7 @@ def main():
     commands = {
         "upload": cmd_upload,
         "probe": cmd_probe,
+        "chat-id": cmd_chat_id,
         "resolve": cmd_resolve,
         "send-test": cmd_send_test,
         "fetch": cmd_fetch,
