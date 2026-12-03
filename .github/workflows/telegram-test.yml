@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "probe, bots, diag, chat-id, send_test, resolve, snapshot, speed, multi, or compare"
+        description: "probe, bots, diag, chat-id, send_test, resolve, snapshot, speed, multi, fetch, or compare"
         required: true
         default: probe
         type: choice
@@ -18,6 +18,7 @@ on:
           - snapshot
           - speed
           - multi
+          - fetch
           - compare
       invite:
         description: "Invite hash or t.me/+ link (resolve mode)"
@@ -129,6 +130,25 @@ jobs:
               ;;
             multi)
               "$PY" dsh-actions/telegram-backup.py multispeed --size-mb 200 --workers "${WORKERS:-4}"
+              ;;
+            fetch)
+              : "${STATE_REPO:?STATE_REPO is required}"
+              : "${STATE_REPO_TOKEN:?STATE_REPO_TOKEN is required}"
+              export GH_TOKEN="$STATE_REPO_TOKEN"
+              dir="$RUNNER_TEMP/fetch"
+              mkdir -p "$dir/out"
+              gh api -H "Accept: application/vnd.github.raw" \
+                "repos/$STATE_REPO/contents/runtime/telegram.json?ref=state" > "$dir/telegram.json"
+              total=$(jq '[.backups[0].files[].bytes] | add' "$dir/telegram.json")
+              count=$(jq '.backups[0].files | length' "$dir/telegram.json")
+              start=$(date +%s%N)
+              "$PY" dsh-actions/telegram-backup.py fetch \
+                --state "$dir/telegram.json" --snapshot latest --out "$dir/out" \
+                --workers "${WORKERS:-4}"
+              end=$(date +%s%N)
+              awk -v b="$total" -v n=$((end - start)) -v c="$count" \
+                'BEGIN{printf "telegram fetch: %d files, %.1f MiB in %.1f s = %.2f MiB/s\n", c, b/1048576, n/1e9, b/1048576/(n/1e9)}'
+              rm -rf "$dir"
               ;;
             compare)
               : "${STATE_REPO:?STATE_REPO is required}"
