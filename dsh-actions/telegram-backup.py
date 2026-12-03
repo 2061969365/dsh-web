@@ -278,6 +278,117 @@ async def upload_file_parallel(client, entity, path, caption, name, workers):
                 pass
 
 
+async def download_file_parallel(client, message, path, workers):
+    path = Path(path)
+    size = message.document.size if message.document else message.file.size
+    if workers <= 1 or size <= 10 * 1024 * 1024:
+        await client.download_media(message, file=str(path))
+        return size
+
+    from telethon import TelegramClient, utils
+    from telethon.errors import FloodWaitError
+    from telethon.sessions import StringSession
+
+    info = utils.get_input_location(message.media)
+    dc_id, location = info
+    if dc_id is None:
+        dc_id = message.document.dc_id if message.document else None
+    api_id = int(env("TELEGRAM_API_ID"))
+    api_hash = env("TELEGRAM_API_HASH")
+    session_str = client.session.save()
+    name = path.name
+
+    worker_clients = [client]
+    try:
+        for _ in range(max(0, workers - 1)):
+            worker = TelegramClient(
+                StringSession(session_str),
+                api_id,
+                api_hash,
+                connection_retries=4,
+                request_retries=4,
+                timeout=60,
+            )
+            await worker.connect()
+            if not await worker.is_user_authorized():
+                await worker.disconnect()
+                fail(2, "parallel download worker session is not authorized")
+            worker_clients.append(worker)
+
+        total_parts = (size + PART_SIZE - 1) // PART_SIZE
+        with open(path, "wb") as handle:
+            handle.truncate(size)
+        queue = asyncio.Queue()
+        for index in range(total_parts):
+            queue.put_nowait(index)
+        errors = []
+        done = 0
+        report_step = max(1, total_parts // 10)
+
+        async def worker_loop(worker):
+            nonlocal done
+            fd = os.open(str(path), os.O_WRONLY)
+            try:
+                while not errors:
+                    try:
+                        index = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    start = index * PART_SIZE
+                    want = min(PART_SIZE, size - start)
+                    chunks = (want + PART_SIZE - 1) // PART_SIZE
+                    for attempt in range(4):
+                        got = 0
+                        try:
+                            async for chunk in worker.iter_download(
+                                location,
+                                offset=start,
+                                limit=chunks,
+                                request_size=PART_SIZE,
+                                file_size=size,
+                                dc_id=dc_id,
+                                msg_data=(message.chat_id, message.id),
+                            ):
+                                if not chunk:
+                                    break
+                                piece = chunk[: want - got]
+                                os.pwrite(fd, piece, start + got)
+                                got += len(piece)
+                                if got >= want:
+                                    break
+                            if got >= want:
+                                break
+                            raise IOError(
+                                f"short read at part {index}: {got}/{want} bytes"
+                            )
+                        except FloodWaitError as exc:
+                            if exc.seconds > 120:
+                                errors.append(exc)
+                                return
+                            await asyncio.sleep(exc.seconds + 1)
+                        except Exception as exc:
+                            if attempt == 3:
+                                errors.append(exc)
+                                return
+                            await asyncio.sleep(1 + attempt)
+                    done += 1
+                    if done == total_parts or done % report_step == 0:
+                        log(f"{name}: {done}/{total_parts} parts")
+            finally:
+                os.close(fd)
+
+        await asyncio.gather(*(worker_loop(c) for c in worker_clients))
+        if errors:
+            raise errors[0]
+        return size
+    finally:
+        for worker in worker_clients[1:]:
+            try:
+                await worker.disconnect()
+            except Exception:
+                pass
+
+
 def build_manifest(snapshot, sid, files):
     return {
         "version": 1,
@@ -674,6 +785,7 @@ async def cmd_speed(args):
             paths.append(path)
             total_bytes += path.stat().st_size
         started = time.monotonic()
+        messages = []
         for index, path in enumerate(paths, start=1):
             message = await upload_file_parallel(
                 client,
@@ -683,12 +795,28 @@ async def cmd_speed(args):
                 path.name,
                 args.workers,
             )
+            messages.append(message)
             sent_ids.append(message.id)
         elapsed = time.monotonic() - started
         mib = total_bytes / (1024 * 1024)
         rate = mib / elapsed if elapsed > 0 else 0
         log(
-            f"speed test: {mib:.1f} MiB in {elapsed:.1f}s = "
+            f"upload speed: {mib:.1f} MiB in {elapsed:.1f}s = "
+            f"{rate:.2f} MiB/s with {args.workers} workers"
+        )
+
+        started = time.monotonic()
+        for index, (message, path) in enumerate(zip(messages, paths), start=1):
+            target = Path(workdir) / f"{path.name}.down"
+            got = await download_file_parallel(
+                client, message, target, args.workers
+            )
+            if got != path.stat().st_size or target.stat().st_size != got:
+                raise IOError(f"downloaded size mismatch for {path.name}")
+        elapsed = time.monotonic() - started
+        rate = mib / elapsed if elapsed > 0 else 0
+        log(
+            f"download speed: {mib:.1f} MiB in {elapsed:.1f}s = "
             f"{rate:.2f} MiB/s with {args.workers} workers"
         )
         if sent_ids:
@@ -741,7 +869,7 @@ async def cmd_fetch(args):
             if message is None:
                 fail(4, f"message {message_id} not found for {name}")
             path = out / name
-            await client.download_media(message, file=str(path))
+            await download_file_parallel(client, message, path, args.workers)
             size = path.stat().st_size
             digest = sha256_file(path)
             if size != item.get("bytes"):
@@ -817,6 +945,11 @@ def build_parser():
     fetch.add_argument("--state", required=True)
     fetch.add_argument("--snapshot", default="latest")
     fetch.add_argument("--out", required=True)
+    fetch.add_argument(
+        "--workers",
+        type=int,
+        default=int(os.environ.get("TELEGRAM_BACKUP_WORKERS", "4") or "4"),
+    )
 
     return parser
 
@@ -828,7 +961,7 @@ def main():
     args = build_parser().parse_args()
     if args.command == "upload" and args.keep < 1:
         fail(3, "--keep must be >= 1")
-    if args.command in ("upload", "speed") and not 1 <= args.workers <= 8:
+    if args.command in ("upload", "speed", "fetch") and not 1 <= args.workers <= 8:
         fail(3, "--workers must be between 1 and 8")
     commands = {
         "upload": cmd_upload,
