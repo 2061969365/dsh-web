@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "probe, chat-id, send_test, or resolve"
+        description: "probe, chat-id, send_test, resolve, or snapshot"
         required: true
         default: probe
         type: choice
@@ -13,6 +13,7 @@ on:
           - chat-id
           - send_test
           - resolve
+          - snapshot
       invite:
         description: "Invite hash or t.me/+ link (resolve mode)"
         required: false
@@ -25,7 +26,7 @@ jobs:
   telegram:
     name: telegram backup test
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -45,6 +46,8 @@ jobs:
         env:
           MODE: ${{ inputs.mode }}
           INVITE: ${{ inputs.invite }}
+          STATE_REPO: ${{ vars.STATE_REPO }}
+          STATE_REPO_TOKEN: ${{ secrets.STATE_REPO_TOKEN }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -69,6 +72,29 @@ jobs:
                 exit 1
               fi
               "$PY" dsh-actions/telegram-backup.py resolve --invite "$INVITE"
+              ;;
+            snapshot)
+              : "${STATE_REPO:?STATE_REPO is required}"
+              : "${STATE_REPO_TOKEN:?STATE_REPO_TOKEN is required}"
+              export GH_TOKEN="$STATE_REPO_TOKEN"
+              dl="$RUNNER_TEMP/snapshot"
+              mkdir -p "$dl"
+              gh api -H "Accept: application/vnd.github.raw" \
+                "repos/$STATE_REPO/contents/runtime/state.json?ref=state" > "$dl/state.json"
+              mapfile -t names < <(jq -r '.trees.home.parts[].name, .trees.work.parts[].name' "$dl/state.json")
+              if [ "${#names[@]}" -eq 0 ]; then
+                echo "::error::state.json has no parts"
+                exit 1
+              fi
+              args=()
+              for name in "${names[@]}"; do
+                gh release download dsh-state --repo "$STATE_REPO" --pattern "$name" --dir "$dl" --clobber
+                args+=(--part "$dl/$name")
+              done
+              "$PY" dsh-actions/telegram-backup.py upload \
+                --snapshot "$dl/state.json" \
+                --state "$RUNNER_TEMP/telegram-manual.json" \
+                --keep 2 "${args[@]}"
               ;;
             *)
               echo "::error::unknown mode: $MODE"
