@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "probe, bots, diag, chat-id, send_test, resolve, snapshot, speed, or compare"
+        description: "probe, bots, diag, chat-id, send_test, resolve, snapshot, speed, multi, or compare"
         required: true
         default: probe
         type: choice
@@ -17,6 +17,7 @@ on:
           - resolve
           - snapshot
           - speed
+          - multi
           - compare
       invite:
         description: "Invite hash or t.me/+ link (resolve mode)"
@@ -125,6 +126,9 @@ jobs:
               ;;
             speed)
               "$PY" dsh-actions/telegram-backup.py speed --files 1 --size-mb 200 --workers "${WORKERS:-8}"
+              ;;
+            multi)
+              "$PY" dsh-actions/telegram-backup.py multispeed --size-mb 200 --workers "${WORKERS:-4}"
               ;;
             compare)
               : "${STATE_REPO:?STATE_REPO is required}"

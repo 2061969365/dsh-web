@@ -883,6 +883,95 @@ async def cmd_speed(args):
             pass
 
 
+async def cmd_multispeed(args):
+    if args.size_mb < 10 or args.size_mb > 1000:
+        fail(3, "--size-mb must be between 10 and 1000")
+    if args.workers < 1 or args.workers > 32:
+        fail(3, "--workers must be between 1 and 32")
+    tokens = all_bot_tokens()
+    workdir = tempfile.mkdtemp(prefix="dsh-multispeed-")
+    clients = []
+    entities = []
+    paths = []
+    messages = []
+    try:
+        for index, token in enumerate(tokens):
+            client, _ = make_client(token)
+            await client.start(bot_token=token)
+            me = await client.get_me()
+            entity = await client.get_entity(chat_value())
+            path = Path(workdir) / f"dsh-multi-{index:02d}.bin"
+            with open(path, "wb") as handle:
+                handle.truncate(args.size_mb * 1024 * 1024)
+            clients.append(client)
+            entities.append(entity)
+            paths.append(path)
+            log(
+                f"bot[{index}] @{getattr(me, 'username', None)} "
+                f"ready for {path.name}"
+            )
+
+        total_bytes = sum(path.stat().st_size for path in paths)
+        mib = total_bytes / (1024 * 1024)
+
+        async def upload_one(index):
+            message = await upload_file_parallel(
+                clients[index],
+                entities[index],
+                paths[index],
+                f"dsh multi speed {index + 1}/{len(paths)}",
+                paths[index].name,
+                args.workers,
+            )
+            messages.append((index, message))
+
+        started = time.monotonic()
+        await asyncio.gather(*(upload_one(i) for i in range(len(paths))))
+        elapsed = time.monotonic() - started
+        log(
+            f"multi upload: {mib:.1f} MiB in {elapsed:.1f}s = "
+            f"{mib / elapsed:.2f} MiB/s with {len(paths)} bots x "
+            f"{args.workers} workers"
+        )
+
+        async def download_one(index):
+            message = next(m for i, m in messages if i == index)
+            target = Path(workdir) / f"{paths[index].name}.down"
+            await download_file_parallel(
+                clients[index], message, target, args.workers
+            )
+
+        started = time.monotonic()
+        await asyncio.gather(*(download_one(i) for i in range(len(paths))))
+        elapsed = time.monotonic() - started
+        log(
+            f"multi download: {mib:.1f} MiB in {elapsed:.1f}s = "
+            f"{mib / elapsed:.2f} MiB/s with {len(paths)} bots x "
+            f"{args.workers} workers"
+        )
+        return 0
+    except SystemExit:
+        raise
+    except Exception as exc:
+        log(f"multi speed test failed: {type(exc).__name__}: {exc}")
+        return 2
+    finally:
+        import shutil
+
+        for index, client in enumerate(clients):
+            ids = [m.id for i, m in messages if i == index]
+            if ids:
+                try:
+                    await client.delete_messages(entities[index], ids)
+                except Exception:
+                    pass
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 async def cmd_fetch(args):
     state = load_json(args.state)
     if not isinstance(state, dict) or not state.get("backups"):
@@ -976,6 +1065,14 @@ def build_parser():
         default=int(os.environ.get("TELEGRAM_BACKUP_WORKERS", "4") or "4"),
     )
 
+    multi = sub.add_parser("multispeed")
+    multi.add_argument("--size-mb", type=int, default=200)
+    multi.add_argument(
+        "--workers",
+        type=int,
+        default=int(os.environ.get("TELEGRAM_BACKUP_WORKERS", "4") or "4"),
+    )
+
     probe = sub.add_parser("probe")
 
     sub.add_parser("bots")
@@ -1011,11 +1108,12 @@ def main():
     args = build_parser().parse_args()
     if args.command == "upload" and args.keep < 1:
         fail(3, "--keep must be >= 1")
-    if args.command in ("upload", "speed", "fetch") and not 1 <= args.workers <= 32:
+    if args.command in ("upload", "speed", "fetch", "multispeed") and not 1 <= args.workers <= 32:
         fail(3, "--workers must be between 1 and 32")
     commands = {
         "upload": cmd_upload,
         "speed": cmd_speed,
+        "multispeed": cmd_multispeed,
         "probe": cmd_probe,
         "bots": cmd_bots,
         "diag": cmd_diag,
