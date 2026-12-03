@@ -20,6 +20,10 @@ on:
         description: "Invite hash or t.me/+ link (resolve mode)"
         required: false
         default: ""
+      workers:
+        description: "Parallel MTProto connections for snapshot/speed (1-8)"
+        required: false
+        default: "8"
 
 permissions:
   contents: read
@@ -48,6 +52,7 @@ jobs:
         env:
           MODE: ${{ inputs.mode }}
           INVITE: ${{ inputs.invite }}
+          WORKERS: ${{ inputs.workers || '8' }}
           STATE_REPO: ${{ vars.STATE_REPO }}
           STATE_REPO_TOKEN: ${{ secrets.STATE_REPO_TOKEN }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
@@ -110,10 +115,10 @@ jobs:
               "$PY" dsh-actions/telegram-backup.py upload \
                 --snapshot "$dl/state.json" \
                 --state "$RUNNER_TEMP/telegram-manual.json" \
-                --keep 2 --workers 4 "${args[@]}"
+                --keep 2 --workers "${WORKERS:-8}" "${args[@]}"
               ;;
             speed)
-              "$PY" dsh-actions/telegram-backup.py speed --files 1 --size-mb 200 --workers 4
+              "$PY" dsh-actions/telegram-backup.py speed --files 1 --size-mb 200 --workers "${WORKERS:-8}"
               ;;
             *)
               echo "::error::unknown mode: $MODE"
