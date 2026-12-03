@@ -106,7 +106,22 @@ def format_chat_id(entity):
     return str(entity.id)
 
 
-def make_client():
+def all_bot_tokens():
+    tokens = []
+    primary = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if primary:
+        tokens.append(primary)
+    raw = os.environ.get("TELEGRAM_BOT_TOKENS", "")
+    for item in raw.replace(";", ",").replace("\n", ",").split(","):
+        item = item.strip()
+        if item and item not in tokens:
+            tokens.append(item)
+    if not tokens:
+        fail(3, "missing required environment variable: TELEGRAM_BOT_TOKEN")
+    return tokens
+
+
+def make_client(bot_token=None):
     from telethon import TelegramClient
     from telethon.sessions import StringSession
 
@@ -115,7 +130,8 @@ def make_client():
     except ValueError:
         fail(3, "TELEGRAM_API_ID must be numeric")
     api_hash = env("TELEGRAM_API_HASH")
-    bot_token = env("TELEGRAM_BOT_TOKEN")
+    if bot_token is None:
+        bot_token = env("TELEGRAM_BOT_TOKEN")
     client = TelegramClient(
         StringSession(),
         api_id,
@@ -611,6 +627,36 @@ async def cmd_upload(args):
             pass
 
 
+async def cmd_bots(_args):
+    tokens = all_bot_tokens()
+    failures = 0
+    for index, token in enumerate(tokens):
+        client, _ = make_client(token)
+        try:
+            await client.start(bot_token=token)
+            me = await client.get_me()
+            entity = await client.get_entity(chat_value())
+            chat = format_chat_id(entity)
+            message = await client.send_message(
+                entity,
+                f"dsh bot check {index}: @{getattr(me, 'username', None)}",
+            )
+            await client.delete_messages(entity, [message.id])
+            log(
+                f"bot[{index}] ok @{getattr(me, 'username', None)} "
+                f"id={me.id} chat={chat} post=ok"
+            )
+        except Exception as exc:
+            failures += 1
+            log(f"bot[{index}] FAILED {type(exc).__name__}: {exc}")
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+    return 1 if failures else 0
+
+
 async def cmd_diag(_args):
     client, bot_token = make_client()
     try:
@@ -932,6 +978,8 @@ def build_parser():
 
     probe = sub.add_parser("probe")
 
+    sub.add_parser("bots")
+
     sub.add_parser("diag")
 
     sub.add_parser("chat-id")
@@ -969,6 +1017,7 @@ def main():
         "upload": cmd_upload,
         "speed": cmd_speed,
         "probe": cmd_probe,
+        "bots": cmd_bots,
         "diag": cmd_diag,
         "chat-id": cmd_chat_id,
         "resolve": cmd_resolve,

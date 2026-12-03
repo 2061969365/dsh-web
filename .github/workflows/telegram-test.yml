@@ -4,12 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "probe, diag, chat-id, send_test, resolve, snapshot, speed, or compare"
+        description: "probe, bots, diag, chat-id, send_test, resolve, snapshot, speed, or compare"
         required: true
         default: probe
         type: choice
         options:
           - probe
+          - bots
           - diag
           - chat-id
           - send_test
@@ -59,6 +60,7 @@ jobs:
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_BOT_TOKENS: ${{ secrets.TELEGRAM_BOT_TOKENS }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           set -euo pipefail
@@ -66,6 +68,9 @@ jobs:
           case "$MODE" in
             probe)
               "$PY" dsh-actions/telegram-backup.py probe
+              ;;
+            bots)
+              "$PY" dsh-actions/telegram-backup.py bots
               ;;
             diag)
               "$PY" dsh-actions/telegram-backup.py diag
