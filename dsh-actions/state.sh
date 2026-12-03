@@ -1080,7 +1080,19 @@ telegram_backup_due() {
   [ "$TELEGRAM_BACKUP_ENABLED" = true ] || return 1
   [ -f "$snapshot_file" ] || { warn "telegram: snapshot file missing"; return 1; }
   if [ "$final" = true ]; then
-    return 0
+    return 1
+  fi
+  if [ -n "${DSH_DEADLINE_EPOCH:-}" ]; then
+    case $DSH_DEADLINE_EPOCH in
+      ''|*[!0-9]*) ;;
+      *)
+        now=$(now_epoch)
+        if [ $((now + 2700)) -ge "$DSH_DEADLINE_EPOCH" ]; then
+          warn "telegram: skipping backup within 45 min of the runtime deadline"
+          return 1
+        fi
+        ;;
+    esac
   fi
   [ -f "$TELEGRAM_STATE_FILE" ] || return 0
   sid=$(jq -r '.id // empty' "$snapshot_file" 2>/dev/null || true)
@@ -1124,7 +1136,7 @@ maybe_telegram_backup() {
     args+=(--part "$p")
   done
   log "telegram backup: uploading $# part(s) for ${sid}"
-  timeout 1200 "$TELEGRAM_PYTHON" "$SCRIPT_DIR/telegram-backup.py" "${args[@]}" >>"$TELEGRAM_LOG" 2>&1 || rc=$?
+  timeout 2700 "$TELEGRAM_PYTHON" "$SCRIPT_DIR/telegram-backup.py" "${args[@]}" >>"$TELEGRAM_LOG" 2>&1 || rc=$?
   if [ "$rc" -eq 0 ]; then
     log "telegram backup complete for ${sid}"
   else
@@ -1463,13 +1475,6 @@ cmd_save() {
   duration=$(( $(now_epoch) - start_epoch ))
   update_meta_save "$snapshot_id" "$raw_mb" "$total_bytes" "$total_parts" "$final" "$over_warn" "$duration" "$count" "$ARCHIVED_COUNT" "$ARCHIVED_BYTES"
   refresh_lock_heartbeat
-  if [ "$TELEGRAM_BACKUP_ENABLED" = true ]; then
-    if (umask 077; printf '%s\n' "$snapshot_json" > "$RUN_DIR/telegram-snapshot.json"); then
-      maybe_telegram_backup "$final" "$RUN_DIR/telegram-snapshot.json" "${all_parts[@]}"
-    else
-      warn "cannot write telegram snapshot manifest; skipping Telegram backup"
-    fi
-  fi
   if [ -f "$STAGE_DIR/home/.session-archive/index.json" ]; then
     cp -f -- "$STAGE_DIR/home/.session-archive/index.json" "$RUNTIME_DIR/sessions-index.json.tmp" \
       && chmod 600 -- "$RUNTIME_DIR/sessions-index.json.tmp" 2>/dev/null \
@@ -1479,6 +1484,14 @@ cmd_save() {
     rm -f -- "$RUNTIME_DIR/sessions-index.json" 2>/dev/null || true
   fi
   commit_control "state: save snapshot $snapshot_id (raw ${raw_mb}MB)"
+  if [ "$TELEGRAM_BACKUP_ENABLED" = true ] && [ "$final" != true ]; then
+    if (umask 077; printf '%s\n' "$snapshot_json" > "$RUN_DIR/telegram-snapshot.json"); then
+      maybe_telegram_backup "$final" "$RUN_DIR/telegram-snapshot.json" "${all_parts[@]}"
+      commit_control "state: telegram backup $snapshot_id"
+    else
+      warn "cannot write telegram snapshot manifest; skipping Telegram backup"
+    fi
+  fi
   if ! cleanup_old_assets; then
     warn "old state asset cleanup failed; continuing"
   fi

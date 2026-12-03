@@ -492,7 +492,8 @@ checkpoint() {
   local rc=0 raw_mb="" temp_mb=""
   LAST_CHECKPOINT_AT="$(date +%s)"
   log "checkpoint: saving state (interval ${CHECKPOINT_EVERY_MIN} min)"
-  state_call save || rc=$?
+  export DSH_DEADLINE_EPOCH="$DEADLINE_EPOCH"
+  state_call --timeout 3000 save || rc=$?
   if (( rc == 0 )); then
     CHECKPOINT_COUNT=$(( CHECKPOINT_COUNT + 1 ))
     CHECKPOINT_FAILURES=0
