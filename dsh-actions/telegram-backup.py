@@ -1108,6 +1108,51 @@ async def cmd_fetch(args):
                 pass
 
 
+async def cmd_cleanup(args):
+    state = load_json(args.state)
+    backups = state.get("backups", []) if isinstance(state, dict) else []
+    if not backups:
+        log("no backups recorded; nothing to delete")
+        return 0
+    tokens = all_bot_tokens()
+    clients = []
+    entities = []
+    try:
+        for token in tokens:
+            client, _ = make_client(token)
+            await connect(client, token)
+            entities.append(await resolve_entity(client))
+            clients.append(client)
+        for entry in backups:
+            groups = {}
+            if entry.get("manifest_message_id"):
+                groups.setdefault(entry.get("manifest_bot", 0), []).append(
+                    entry["manifest_message_id"]
+                )
+            for item in entry.get("files", []):
+                if item.get("message_id"):
+                    groups.setdefault(item.get("bot", 0), []).append(
+                        item["message_id"]
+                    )
+            for bot_index, ids in groups.items():
+                if bot_index >= len(clients):
+                    bot_index = 0
+                await clients[bot_index].delete_messages(entities[bot_index], ids)
+            log(f"deleted backup {entry.get('snapshot_id')}")
+        return 0
+    except SystemExit:
+        raise
+    except Exception as exc:
+        log(f"cleanup failed: {type(exc).__name__}: {exc}")
+        return 2
+    finally:
+        for client in clients:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--debug", action="store_true")
@@ -1172,6 +1217,9 @@ def build_parser():
         default=int(os.environ.get("TELEGRAM_BACKUP_WORKERS", "4") or "4"),
     )
 
+    cleanup = sub.add_parser("cleanup")
+    cleanup.add_argument("--state", required=True)
+
     return parser
 
 
@@ -1195,6 +1243,7 @@ def main():
         "resolve": cmd_resolve,
         "send-test": cmd_send_test,
         "fetch": cmd_fetch,
+        "cleanup": cmd_cleanup,
     }
     try:
         return asyncio.run(commands[args.command](args))

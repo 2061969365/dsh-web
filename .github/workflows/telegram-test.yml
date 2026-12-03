@@ -138,6 +138,8 @@ jobs:
               end=$(date +%s%N)
               awk -v b="$total" -v n=$((end - start)) -v c="$count" \
                 'BEGIN{printf "snapshot download: %d files, %.1f MiB in %.1f s = %.2f MiB/s\n", c, b/1048576, n/1e9, b/1048576/(n/1e9)}'
+              "$PY" dsh-actions/telegram-backup.py cleanup \
+                --state "$RUNNER_TEMP/telegram-manual.json"
               ;;
             speed)
               "$PY" dsh-actions/telegram-backup.py speed --files 1 --size-mb 200 --workers "${WORKERS:-8}"
