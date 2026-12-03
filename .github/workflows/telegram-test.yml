@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "probe, diag, chat-id, send_test, resolve, snapshot, or speed"
+        description: "probe, diag, chat-id, send_test, resolve, snapshot, speed, or compare"
         required: true
         default: probe
         type: choice
@@ -16,6 +16,7 @@ on:
           - resolve
           - snapshot
           - speed
+          - compare
       invite:
         description: "Invite hash or t.me/+ link (resolve mode)"
         required: false
@@ -119,6 +120,38 @@ jobs:
               ;;
             speed)
               "$PY" dsh-actions/telegram-backup.py speed --files 1 --size-mb 200 --workers "${WORKERS:-8}"
+              ;;
+            compare)
+              : "${STATE_REPO:?STATE_REPO is required}"
+              : "${STATE_REPO_TOKEN:?STATE_REPO_TOKEN is required}"
+              export GH_TOKEN="$STATE_REPO_TOKEN"
+              dir="$RUNNER_TEMP/compare"
+              mkdir -p "$dir/gh" "$dir/tg"
+              gh api -H "Accept: application/vnd.github.raw" \
+                "repos/$STATE_REPO/contents/runtime/state.json?ref=state" > "$dir/state.json"
+              gh api -H "Accept: application/vnd.github.raw" \
+                "repos/$STATE_REPO/contents/runtime/telegram.json?ref=state" > "$dir/telegram.json"
+              name=$(jq -r '.trees.home.parts[0].name' "$dir/state.json")
+              size=$(jq -r '.trees.home.parts[0].bytes' "$dir/state.json")
+              sha=$(jq -r '.trees.home.parts[0].sha256' "$dir/state.json")
+              start=$(date +%s%N)
+              gh release download dsh-state --repo "$STATE_REPO" --pattern "$name" --dir "$dir/gh" --clobber
+              end=$(date +%s%N)
+              got=$(stat -c%s "$dir/gh/$name")
+              [ "$got" = "$size" ] || { echo "::error::github size mismatch"; exit 1; }
+              echo "$sha  $dir/gh/$name" | sha256sum -c -
+              awk -v b="$size" -v n=$((end - start)) \
+                'BEGIN{printf "github release: %.1f MiB in %.1f s = %.2f MiB/s\n", b/1048576, n/1e9, b/1048576/(n/1e9)}'
+              tname=$(jq -r '.backups[0].files[0].name' "$dir/telegram.json")
+              tsize=$(jq -r '.backups[0].files[0].bytes' "$dir/telegram.json")
+              start=$(date +%s%N)
+              "$PY" dsh-actions/telegram-backup.py fetch \
+                --state "$dir/telegram.json" --snapshot latest --out "$dir/tg" \
+                --workers "${WORKERS:-4}" --name "$tname"
+              end=$(date +%s%N)
+              awk -v b="$tsize" -v n=$((end - start)) \
+                'BEGIN{printf "telegram: %.1f MiB in %.1f s = %.2f MiB/s\n", b/1048576, n/1e9, b/1048576/(n/1e9)}'
+              rm -rf "$dir"
               ;;
             *)
               echo "::error::unknown mode: $MODE"

@@ -864,6 +864,8 @@ async def cmd_fetch(args):
             message_id = item.get("message_id")
             if not name or not message_id:
                 fail(4, "backup entry is missing file name or message id")
+            if args.name and name not in args.name:
+                continue
             message = await client.get_messages(entity, ids=message_id)
             if message is None:
                 fail(4, f"message {message_id} not found for {name}")
@@ -944,6 +946,7 @@ def build_parser():
     fetch.add_argument("--state", required=True)
     fetch.add_argument("--snapshot", default="latest")
     fetch.add_argument("--out", required=True)
+    fetch.add_argument("--name", action="append", default=[])
     fetch.add_argument(
         "--workers",
         type=int,
