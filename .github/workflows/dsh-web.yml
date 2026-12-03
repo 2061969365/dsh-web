@@ -46,6 +46,9 @@ env:
   SESSION_HOT_MAX: ${{ vars.SESSION_HOT_MAX || '50' }}
   SESSION_HOT_DAYS: ${{ vars.SESSION_HOT_DAYS || '30' }}
   SESSION_ARCHIVE_MIN_AGE_SEC: ${{ vars.SESSION_ARCHIVE_MIN_AGE_SEC || '60' }}
+  TELEGRAM_BACKUP_ENABLED: ${{ vars.TELEGRAM_BACKUP_ENABLED || 'false' }}
+  TELEGRAM_BACKUP_INTERVAL_MIN: ${{ vars.TELEGRAM_BACKUP_INTERVAL_MIN || '120' }}
+  TELEGRAM_BACKUP_KEEP: ${{ vars.TELEGRAM_BACKUP_KEEP || '2' }}
   DSH_MIN_FREE_MB: ${{ vars.DSH_MIN_FREE_MB || '5120' }}
   DSH_TEMP_WARN_MB: ${{ vars.DSH_TEMP_WARN_MB || '8192' }}
   DSH_DEBUG_LOG_TAIL: ${{ vars.DSH_DEBUG_LOG_TAIL || 'false' }}
@@ -78,6 +81,10 @@ jobs:
           SESSION_ARCHIVE_TOKEN: ${{ secrets.SESSION_ARCHIVE_TOKEN }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DSH_NOTIFY_WEBHOOK: ${{ secrets.DSH_NOTIFY_WEBHOOK }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           set -euo pipefail
 
@@ -97,6 +104,16 @@ jobs:
             fi
             echo "::add-mask::${!name}"
           done
+
+          if [ "${TELEGRAM_BACKUP_ENABLED:-false}" = "true" ]; then
+            for name in TELEGRAM_API_ID TELEGRAM_API_HASH TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID; do
+              if [ -z "${!name:-}" ]; then
+                echo "::error::TELEGRAM_BACKUP_ENABLED is true but secret $name is not set"
+                exit 1
+              fi
+              echo "::add-mask::${!name}"
+            done
+          fi
 
           if [ -n "${DEEPSEEK_API_KEY:-}" ]; then
             echo "::add-mask::$DEEPSEEK_API_KEY"
@@ -328,6 +345,17 @@ jobs:
           sudo install -m 0755 "$work/gitleaks" /usr/local/bin/gitleaks
           gitleaks version
 
+      - name: Install Telegram backup dependencies
+        if: vars.TELEGRAM_BACKUP_ENABLED == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/telegram-venv"
+          "$RUNNER_TEMP/telegram-venv/bin/python" -m pip install --disable-pip-version-check --quiet \
+            "telethon==1.46.0" cryptg
+          echo "TELEGRAM_PYTHON=$RUNNER_TEMP/telegram-venv/bin/python" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/telegram-venv/bin/python" -c "import telethon; print('telethon', telethon.__version__)"
+
       - name: Initialize state
         id: init
         shell: bash
@@ -348,6 +376,10 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DEEP_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DSH_NOTIFY_WEBHOOK: ${{ secrets.DSH_NOTIFY_WEBHOOK }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: timeout --signal=TERM --kill-after=180s 20700 bash dsh-actions/run.sh
 
@@ -375,6 +407,9 @@ jobs:
             fi
             if [ -n "${RUN_DIR:-}" ] && [ -f "$RUN_DIR/url.txt" ]; then
               echo "| access | fixed public URL + dsh-pocket password (password not printed) |"
+            fi
+            if [ "${TELEGRAM_BACKUP_ENABLED:-false}" = "true" ]; then
+              echo "| telegram backup | \`enabled\` |"
             fi
             echo ""
             echo "Logs and snapshots stay under the runner scratch directory. The dsh-pocket PIN and settings stay in local 0600 files; this summary does not print them."

@@ -1,0 +1,73 @@
+name: telegram-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "probe, send_test, or resolve"
+        required: true
+        default: probe
+        type: choice
+        options:
+          - probe
+          - send_test
+          - resolve
+      invite:
+        description: "Invite hash or t.me/+ link (resolve mode)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  telegram:
+    name: telegram backup test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Telethon
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/telegram-venv"
+          "$RUNNER_TEMP/telegram-venv/bin/python" -m pip install --disable-pip-version-check --quiet \
+            "telethon==1.46.0" cryptg
+
+      - name: Run Telegram test
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          INVITE: ${{ inputs.invite }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/telegram-venv/bin/python"
+          case "$MODE" in
+            probe)
+              "$PY" dsh-actions/telegram-backup.py probe
+              ;;
+            send_test)
+              printf 'dsh telegram test %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RUNNER_TEMP/test.txt"
+              "$PY" dsh-actions/telegram-backup.py send-test --file "$RUNNER_TEMP/test.txt"
+              ;;
+            resolve)
+              if [ -z "${INVITE:-}" ]; then
+                echo "::error::invite is required for resolve mode"
+                exit 1
+              fi
+              "$PY" dsh-actions/telegram-backup.py resolve --invite "$INVITE"
+              ;;
+            *)
+              echo "::error::unknown mode: $MODE"
+              exit 1
+              ;;
+          esac

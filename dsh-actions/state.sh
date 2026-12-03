@@ -28,6 +28,10 @@ SESSION_ARCHIVE_ENABLED=${SESSION_ARCHIVE_ENABLED:-false}
 SESSION_HOT_MAX=${SESSION_HOT_MAX:-50}
 SESSION_HOT_DAYS=${SESSION_HOT_DAYS:-30}
 SESSION_ARCHIVE_MIN_AGE_SEC=${SESSION_ARCHIVE_MIN_AGE_SEC:-60}
+TELEGRAM_BACKUP_ENABLED=${TELEGRAM_BACKUP_ENABLED:-false}
+TELEGRAM_BACKUP_INTERVAL_MIN=${TELEGRAM_BACKUP_INTERVAL_MIN:-120}
+TELEGRAM_BACKUP_KEEP=${TELEGRAM_BACKUP_KEEP:-2}
+TELEGRAM_PYTHON=${TELEGRAM_PYTHON:-python3}
 
 STATE_TAG=dsh-state
 EXCLUDES=$SCRIPT_DIR/sync-excludes.txt
@@ -41,6 +45,8 @@ LOCK_FILE=$RUNTIME_DIR/lock.json
 STATE_FILE=$RUNTIME_DIR/state.json
 PREV_FILE=$RUNTIME_DIR/state.prev.json
 URL_FILE=$RUNTIME_DIR/url.txt
+TELEGRAM_STATE_FILE=$RUNTIME_DIR/telegram.json
+TELEGRAM_LOG=$RUN_DIR/telegram.log
 CLEAN_STAGING=false
 CLEAN_DOWNLOADS=false
 RESTORED_FROM=none
@@ -74,6 +80,8 @@ Environment:
   optional: DSH_VERSION DSH_PERSIST_CREDENTIALS DSH_KEEP_STAGING
             SESSION_ARCHIVE_ENABLED SESSION_HOT_MAX SESSION_HOT_DAYS
             SESSION_ARCHIVE_MIN_AGE_SEC
+            TELEGRAM_BACKUP_ENABLED TELEGRAM_BACKUP_INTERVAL_MIN
+            TELEGRAM_BACKUP_KEEP TELEGRAM_PYTHON
             DSH_SKIP_GITLEAKS DSH_GITLEAKS_BLOCK STATE_LOCK_STALE_MIN
 USAGE
 }
@@ -143,6 +151,17 @@ validate_numbers() {
     *) die 1 "SESSION_ARCHIVE_ENABLED must be true or false" ;;
   esac
   for var in SESSION_HOT_MAX SESSION_HOT_DAYS SESSION_ARCHIVE_MIN_AGE_SEC; do
+    val=${!var}
+    case $val in
+      ''|*[!0-9]*) die 1 "$var must be a positive integer" ;;
+    esac
+    [ "$val" -gt 0 ] || die 1 "$var must be a positive integer"
+  done
+  case $TELEGRAM_BACKUP_ENABLED in
+    true|false) ;;
+    *) die 1 "TELEGRAM_BACKUP_ENABLED must be true or false" ;;
+  esac
+  for var in TELEGRAM_BACKUP_INTERVAL_MIN TELEGRAM_BACKUP_KEEP; do
     val=${!var}
     case $val in
       ''|*[!0-9]*) die 1 "$var must be a positive integer" ;;
@@ -1056,6 +1075,64 @@ run_gitleaks() {
   return 0
 }
 
+telegram_backup_due() {
+  local final=$1 snapshot_file=$2 sid last last_epoch now
+  [ "$TELEGRAM_BACKUP_ENABLED" = true ] || return 1
+  [ -f "$snapshot_file" ] || { warn "telegram: snapshot file missing"; return 1; }
+  if [ "$final" = true ]; then
+    return 0
+  fi
+  [ -f "$TELEGRAM_STATE_FILE" ] || return 0
+  sid=$(jq -r '.id // empty' "$snapshot_file" 2>/dev/null || true)
+  last=$(jq -r '.backups[0].snapshot_id // empty' "$TELEGRAM_STATE_FILE" 2>/dev/null || true)
+  if [ -n "$sid" ] && [ "$sid" = "$last" ]; then
+    return 1
+  fi
+  last=$(jq -r '.backups[0].uploaded_at // empty' "$TELEGRAM_STATE_FILE" 2>/dev/null || true)
+  if [ -z "$last" ]; then
+    return 0
+  fi
+  last_epoch=$(date -u -d "$last" +%s 2>/dev/null || printf '0')
+  case $last_epoch in
+    ''|*[!0-9]*) last_epoch=0 ;;
+  esac
+  if [ "$last_epoch" -le 0 ]; then
+    return 0
+  fi
+  now=$(now_epoch)
+  if [ $((now - last_epoch)) -lt $((TELEGRAM_BACKUP_INTERVAL_MIN * 60)) ]; then
+    return 1
+  fi
+  return 0
+}
+
+maybe_telegram_backup() {
+  local final=$1 snapshot_file=$2
+  shift 2
+  [ "$TELEGRAM_BACKUP_ENABLED" = true ] || return 0
+  if ! telegram_backup_due "$final" "$snapshot_file"; then
+    log "telegram backup skipped (interval ${TELEGRAM_BACKUP_INTERVAL_MIN} min)"
+    return 0
+  fi
+  local -a args=(upload --snapshot "$snapshot_file" --state "$TELEGRAM_STATE_FILE" --keep "$TELEGRAM_BACKUP_KEEP")
+  if [ "$final" = true ]; then
+    args+=(--final)
+  fi
+  local p rc=0 sid
+  sid=$(jq -r '.id // "unknown"' "$snapshot_file" 2>/dev/null || printf 'unknown')
+  for p in "$@"; do
+    args+=(--part "$p")
+  done
+  log "telegram backup: uploading $# part(s) for ${sid}"
+  timeout 1200 "$TELEGRAM_PYTHON" "$SCRIPT_DIR/telegram-backup.py" "${args[@]}" >>"$TELEGRAM_LOG" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    log "telegram backup complete for ${sid}"
+  else
+    warn "telegram backup failed (rc=$rc); state save continues; see $TELEGRAM_LOG"
+  fi
+  return 0
+}
+
 cleanup_old_assets() {
   local cur prev names name id
   cur=$(jq -r '.id // empty' "$STATE_FILE" 2>/dev/null) || return 1
@@ -1386,6 +1463,13 @@ cmd_save() {
   duration=$(( $(now_epoch) - start_epoch ))
   update_meta_save "$snapshot_id" "$raw_mb" "$total_bytes" "$total_parts" "$final" "$over_warn" "$duration" "$count" "$ARCHIVED_COUNT" "$ARCHIVED_BYTES"
   refresh_lock_heartbeat
+  if [ "$TELEGRAM_BACKUP_ENABLED" = true ]; then
+    if (umask 077; printf '%s\n' "$snapshot_json" > "$RUN_DIR/telegram-snapshot.json"); then
+      maybe_telegram_backup "$final" "$RUN_DIR/telegram-snapshot.json" "${all_parts[@]}"
+    else
+      warn "cannot write telegram snapshot manifest; skipping Telegram backup"
+    fi
+  fi
   if [ -f "$STAGE_DIR/home/.session-archive/index.json" ]; then
     cp -f -- "$STAGE_DIR/home/.session-archive/index.json" "$RUNTIME_DIR/sessions-index.json.tmp" \
       && chmod 600 -- "$RUNTIME_DIR/sessions-index.json.tmp" 2>/dev/null \
@@ -1467,7 +1551,7 @@ cmd_release_lock() {
 
 cmd_status() {
   need_cmd jq
-  local snap=null prev=null last=null raw=null
+  local snap=null prev=null last=null raw=null telegram=null
   local lock_present=false lock_ours=false lock_stale=false
   local url_published=false staging_present=false
   local free=0 fd=/ age
@@ -1487,6 +1571,9 @@ cmd_status() {
   case $raw in
     ''|*[!0-9]*) raw=null ;;
   esac
+  if [ -f "$TELEGRAM_STATE_FILE" ] && jq -e . "$TELEGRAM_STATE_FILE" >/dev/null 2>&1; then
+    telegram=$(jq -c '{updated_at,chat_id,backups:(.backups | length),latest:(.backups[0].snapshot_id // null)}' "$TELEGRAM_STATE_FILE" 2>/dev/null || printf 'null')
+  fi
   if [ -f "$LOCK_FILE" ]; then
     lock_present=true
     if lock_is_ours; then lock_ours=true; fi
@@ -1512,6 +1599,7 @@ cmd_status() {
     --argjson previous "$prev" \
     --argjson last_save "$last" \
     --argjson raw_mb "$raw" \
+    --argjson telegram "$telegram" \
     --argjson lock_present "$lock_present" \
     --argjson lock_ours "$lock_ours" \
     --argjson lock_stale "$lock_stale" \
@@ -1529,6 +1617,7 @@ cmd_status() {
        previous:$previous,
        raw_mb:$raw_mb,
        last_save:$last_save,
+       telegram:$telegram,
        lock:{present:$lock_present,ours:$lock_ours,stale:$lock_stale},
        url_published:$url_published,
        staging_present:$staging_present,

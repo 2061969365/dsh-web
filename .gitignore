@@ -7,5 +7,7 @@
 state/
 run/
 node_modules/
+__pycache__/
+*.pyc
 REVIEW.md
 README.md
