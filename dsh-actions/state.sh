@@ -31,6 +31,7 @@ SESSION_ARCHIVE_MIN_AGE_SEC=${SESSION_ARCHIVE_MIN_AGE_SEC:-60}
 TELEGRAM_BACKUP_ENABLED=${TELEGRAM_BACKUP_ENABLED:-false}
 TELEGRAM_BACKUP_INTERVAL_MIN=${TELEGRAM_BACKUP_INTERVAL_MIN:-120}
 TELEGRAM_BACKUP_KEEP=${TELEGRAM_BACKUP_KEEP:-2}
+TELEGRAM_BACKUP_WORKERS=${TELEGRAM_BACKUP_WORKERS:-4}
 TELEGRAM_PYTHON=${TELEGRAM_PYTHON:-python3}
 
 STATE_TAG=dsh-state
@@ -81,7 +82,7 @@ Environment:
             SESSION_ARCHIVE_ENABLED SESSION_HOT_MAX SESSION_HOT_DAYS
             SESSION_ARCHIVE_MIN_AGE_SEC
             TELEGRAM_BACKUP_ENABLED TELEGRAM_BACKUP_INTERVAL_MIN
-            TELEGRAM_BACKUP_KEEP TELEGRAM_PYTHON
+            TELEGRAM_BACKUP_KEEP TELEGRAM_BACKUP_WORKERS TELEGRAM_PYTHON
             DSH_SKIP_GITLEAKS DSH_GITLEAKS_BLOCK STATE_LOCK_STALE_MIN
 USAGE
 }
@@ -168,6 +169,11 @@ validate_numbers() {
     esac
     [ "$val" -gt 0 ] || die 1 "$var must be a positive integer"
   done
+  case $TELEGRAM_BACKUP_WORKERS in
+    ''|*[!0-9]*) die 1 "TELEGRAM_BACKUP_WORKERS must be an integer from 1 to 8" ;;
+  esac
+  [ "$TELEGRAM_BACKUP_WORKERS" -ge 1 ] && [ "$TELEGRAM_BACKUP_WORKERS" -le 8 ] \
+    || die 1 "TELEGRAM_BACKUP_WORKERS must be an integer from 1 to 8"
 }
 
 require_repo_env() {
@@ -1126,7 +1132,7 @@ maybe_telegram_backup() {
     log "telegram backup skipped (interval ${TELEGRAM_BACKUP_INTERVAL_MIN} min)"
     return 0
   fi
-  local -a args=(upload --snapshot "$snapshot_file" --state "$TELEGRAM_STATE_FILE" --keep "$TELEGRAM_BACKUP_KEEP")
+  local -a args=(upload --snapshot "$snapshot_file" --state "$TELEGRAM_STATE_FILE" --keep "$TELEGRAM_BACKUP_KEEP" --workers "$TELEGRAM_BACKUP_WORKERS")
   if [ "$final" = true ]; then
     args+=(--final)
   fi

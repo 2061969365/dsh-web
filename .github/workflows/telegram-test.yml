@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "probe, diag, chat-id, send_test, resolve, or snapshot"
+        description: "probe, diag, chat-id, send_test, resolve, snapshot, or speed"
         required: true
         default: probe
         type: choice
@@ -15,6 +15,7 @@ on:
           - send_test
           - resolve
           - snapshot
+          - speed
       invite:
         description: "Invite hash or t.me/+ link (resolve mode)"
         required: false
@@ -109,7 +110,10 @@ jobs:
               "$PY" dsh-actions/telegram-backup.py upload \
                 --snapshot "$dl/state.json" \
                 --state "$RUNNER_TEMP/telegram-manual.json" \
-                --keep 2 "${args[@]}"
+                --keep 2 --workers 4 "${args[@]}"
+              ;;
+            speed)
+              "$PY" dsh-actions/telegram-backup.py speed --files 1 --size-mb 200 --workers 4
               ;;
             *)
               echo "::error::unknown mode: $MODE"

@@ -24,12 +24,14 @@ import logging
 import os
 import sys
 import tempfile
+import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
 MAX_FILE_BYTES = 2_000_000_000
 CHUNK = 4 * 1024 * 1024
+PART_SIZE = 512 * 1024
 
 
 def log(message):
@@ -181,6 +183,101 @@ async def send_file(client, entity, path, caption, name):
             raise
 
 
+async def upload_file_parallel(client, entity, path, caption, name, workers):
+    path = Path(path)
+    size = path.stat().st_size
+    if workers <= 1 or size <= 10 * 1024 * 1024:
+        return await send_file(client, entity, path, caption, name)
+
+    from telethon import TelegramClient
+    from telethon.errors import FloodWaitError
+    from telethon.helpers import generate_random_long
+    from telethon.sessions import StringSession
+    from telethon.tl import types
+    from telethon.tl.functions.upload import SaveBigFilePartRequest
+
+    total_parts = (size + PART_SIZE - 1) // PART_SIZE
+    file_id = generate_random_long()
+    api_id = int(env("TELEGRAM_API_ID"))
+    api_hash = env("TELEGRAM_API_HASH")
+    session_str = client.session.save()
+
+    worker_clients = [client]
+    try:
+        for _ in range(max(0, workers - 1)):
+            worker = TelegramClient(
+                StringSession(session_str),
+                api_id,
+                api_hash,
+                connection_retries=4,
+                request_retries=4,
+                timeout=60,
+            )
+            await worker.connect()
+            if not await worker.is_user_authorized():
+                await worker.disconnect()
+                fail(2, "parallel upload worker session is not authorized")
+            worker_clients.append(worker)
+
+        queue = asyncio.Queue()
+        for index in range(total_parts):
+            queue.put_nowait(index)
+        errors = []
+        done = 0
+        report_step = max(1, total_parts // 10)
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+
+            async def worker_loop(worker):
+                nonlocal done
+                while not errors:
+                    try:
+                        index = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    data = os.pread(fd, PART_SIZE, index * PART_SIZE)
+                    if not data:
+                        errors.append(RuntimeError(f"empty part {index}"))
+                        return
+                    for attempt in range(4):
+                        try:
+                            await worker(
+                                SaveBigFilePartRequest(
+                                    file_id, index, total_parts, data
+                                )
+                            )
+                            break
+                        except FloodWaitError as exc:
+                            if exc.seconds > 120:
+                                errors.append(exc)
+                                return
+                            await asyncio.sleep(exc.seconds + 1)
+                        except Exception as exc:
+                            if attempt == 3:
+                                errors.append(exc)
+                                return
+                            await asyncio.sleep(1 + attempt)
+                    done += 1
+                    if done == total_parts or done % report_step == 0:
+                        log(f"{name}: {done}/{total_parts} parts")
+
+            await asyncio.gather(*(worker_loop(c) for c in worker_clients))
+        finally:
+            os.close(fd)
+        if errors:
+            raise errors[0]
+        input_file = types.InputFileBig(file_id, total_parts, name)
+        return await client.send_file(
+            entity, input_file, caption=caption, force_document=True
+        )
+    finally:
+        for worker in worker_clients[1:]:
+            try:
+                await worker.disconnect()
+            except Exception:
+                pass
+
+
 def build_manifest(snapshot, sid, files):
     return {
         "version": 1,
@@ -289,8 +386,8 @@ async def cmd_upload(args):
         count = len(files)
         for index, item in enumerate(files, start=1):
             caption = f"dsh-state {sid} {index}/{count}"
-            message = await send_file(
-                client, entity, item["path"], caption, item["name"]
+            message = await upload_file_parallel(
+                client, entity, item["path"], caption, item["name"], args.workers
             )
             sent_ids.append(message.id)
             item["message_id"] = message.id
@@ -555,6 +652,64 @@ async def cmd_send_test(args):
             pass
 
 
+async def cmd_speed(args):
+    if args.files < 1 or args.files > 8:
+        fail(3, "--files must be between 1 and 8")
+    if args.size_mb < 10 or args.size_mb > 1000:
+        fail(3, "--size-mb must be between 10 and 1000")
+    if args.workers < 1 or args.workers > 8:
+        fail(3, "--workers must be between 1 and 8")
+    client, bot_token = make_client()
+    sent_ids = []
+    workdir = tempfile.mkdtemp(prefix="dsh-speed-")
+    try:
+        await connect(client, bot_token)
+        entity = await resolve_entity(client)
+        total_bytes = 0
+        paths = []
+        for index in range(args.files):
+            path = Path(workdir) / f"dsh-speed-{index:02d}.bin"
+            with open(path, "wb") as handle:
+                handle.truncate(args.size_mb * 1024 * 1024)
+            paths.append(path)
+            total_bytes += path.stat().st_size
+        started = time.monotonic()
+        for index, path in enumerate(paths, start=1):
+            message = await upload_file_parallel(
+                client,
+                entity,
+                path,
+                f"dsh speed test {index}/{args.files}",
+                path.name,
+                args.workers,
+            )
+            sent_ids.append(message.id)
+        elapsed = time.monotonic() - started
+        mib = total_bytes / (1024 * 1024)
+        rate = mib / elapsed if elapsed > 0 else 0
+        log(
+            f"speed test: {mib:.1f} MiB in {elapsed:.1f}s = "
+            f"{rate:.2f} MiB/s with {args.workers} workers"
+        )
+        if sent_ids:
+            await client.delete_messages(entity, sent_ids)
+            log(f"deleted {len(sent_ids)} speed test message(s)")
+        return 0
+    except SystemExit:
+        raise
+    except Exception as exc:
+        log(f"speed test failed: {type(exc).__name__}: {exc}")
+        return 2
+    finally:
+        import shutil
+
+        shutil.rmtree(workdir, ignore_errors=True)
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
 async def cmd_fetch(args):
     state = load_json(args.state)
     if not isinstance(state, dict) or not state.get("backups"):
@@ -631,6 +786,20 @@ def build_parser():
     )
     upload.add_argument("--final", action="store_true")
     upload.add_argument("--dry-run", action="store_true")
+    upload.add_argument(
+        "--workers",
+        type=int,
+        default=int(os.environ.get("TELEGRAM_BACKUP_WORKERS", "4") or "4"),
+    )
+
+    speed = sub.add_parser("speed")
+    speed.add_argument("--files", type=int, default=1)
+    speed.add_argument("--size-mb", type=int, default=200)
+    speed.add_argument(
+        "--workers",
+        type=int,
+        default=int(os.environ.get("TELEGRAM_BACKUP_WORKERS", "4") or "4"),
+    )
 
     probe = sub.add_parser("probe")
 
@@ -659,8 +828,11 @@ def main():
     args = build_parser().parse_args()
     if args.command == "upload" and args.keep < 1:
         fail(3, "--keep must be >= 1")
+    if args.command in ("upload", "speed") and not 1 <= args.workers <= 8:
+        fail(3, "--workers must be between 1 and 8")
     commands = {
         "upload": cmd_upload,
+        "speed": cmd_speed,
         "probe": cmd_probe,
         "diag": cmd_diag,
         "chat-id": cmd_chat_id,
