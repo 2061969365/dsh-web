@@ -170,10 +170,10 @@ validate_numbers() {
     [ "$val" -gt 0 ] || die 1 "$var must be a positive integer"
   done
   case $TELEGRAM_BACKUP_WORKERS in
-    ''|*[!0-9]*) die 1 "TELEGRAM_BACKUP_WORKERS must be an integer from 1 to 8" ;;
+    ''|*[!0-9]*) die 1 "TELEGRAM_BACKUP_WORKERS must be an integer from 1 to 32" ;;
   esac
-  [ "$TELEGRAM_BACKUP_WORKERS" -ge 1 ] && [ "$TELEGRAM_BACKUP_WORKERS" -le 8 ] \
-    || die 1 "TELEGRAM_BACKUP_WORKERS must be an integer from 1 to 8"
+  [ "$TELEGRAM_BACKUP_WORKERS" -ge 1 ] && [ "$TELEGRAM_BACKUP_WORKERS" -le 32 ] \
+    || die 1 "TELEGRAM_BACKUP_WORKERS must be an integer from 1 to 32"
 }
 
 require_repo_env() {

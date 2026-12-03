@@ -21,7 +21,7 @@ on:
         required: false
         default: ""
       workers:
-        description: "Parallel MTProto connections for snapshot/speed (1-8)"
+        description: "Parallel MTProto connections for snapshot/speed (1-32)"
         required: false
         default: "8"
 

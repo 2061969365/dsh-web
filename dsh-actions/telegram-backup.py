@@ -767,8 +767,8 @@ async def cmd_speed(args):
         fail(3, "--files must be between 1 and 8")
     if args.size_mb < 10 or args.size_mb > 1000:
         fail(3, "--size-mb must be between 10 and 1000")
-    if args.workers < 1 or args.workers > 8:
-        fail(3, "--workers must be between 1 and 8")
+    if args.workers < 1 or args.workers > 32:
+        fail(3, "--workers must be between 1 and 32")
     client, bot_token = make_client()
     sent_ids = []
     workdir = tempfile.mkdtemp(prefix="dsh-speed-")
@@ -960,8 +960,8 @@ def main():
     args = build_parser().parse_args()
     if args.command == "upload" and args.keep < 1:
         fail(3, "--keep must be >= 1")
-    if args.command in ("upload", "speed", "fetch") and not 1 <= args.workers <= 8:
-        fail(3, "--workers must be between 1 and 8")
+    if args.command in ("upload", "speed", "fetch") and not 1 <= args.workers <= 32:
+        fail(3, "--workers must be between 1 and 32")
     commands = {
         "upload": cmd_upload,
         "speed": cmd_speed,
