@@ -1177,24 +1177,24 @@ async def cmd_prune(args):
             await connect(client, token)
             entities.append(await resolve_entity(client))
             clients.append(client)
-        for bot_index, client in enumerate(clients):
-            stale = []
+        stale = set()
+        if clients:
             ids = list(range(1, args.scan + 1))
-            log(f"bot[{bot_index}]: probing message ids 1..{args.scan}")
+            log(f"probing message ids 1..{args.scan}")
             found = 0
             for start in range(0, len(ids), 100):
                 chunk = ids[start : start + 100]
                 try:
                     batch = await asyncio.wait_for(
-                        client.get_messages(entities[bot_index], ids=chunk),
+                        clients[0].get_messages(entities[0], ids=chunk),
                         timeout=args.timeout,
                     )
                 except asyncio.TimeoutError:
-                    log(f"bot[{bot_index}]: probe timed out at id {chunk[0]}")
+                    log(f"probe timed out at id {chunk[0]}")
                     continue
                 except Exception as exc:
                     log(
-                        f"bot[{bot_index}]: probe failed at id {chunk[0]} "
+                        f"probe failed at id {chunk[0]} "
                         f"({type(exc).__name__}: {exc})"
                     )
                     continue
@@ -1220,22 +1220,20 @@ async def cmd_prune(args):
                         or name.startswith("dsh-telegram-")
                     )
                     if looks_dsh and message.id not in keep_ids:
-                        stale.append(message.id)
-            log(f"bot[{bot_index}]: accessible {found} message(s)")
-            if not stale:
-                log(f"bot[{bot_index}]: nothing stale")
-                continue
-            if args.dry_run:
-                log(
-                    f"bot[{bot_index}]: would delete {len(stale)} message(s): "
-                    f"{stale}"
-                )
-                continue
-            for start in range(0, len(stale), 100):
-                chunk = stale[start : start + 100]
-                await client.delete_messages(entities[bot_index], chunk)
-                total += len(chunk)
-            log(f"bot[{bot_index}]: deleted {len(stale)} stale message(s)")
+                        stale.add(message.id)
+            log(f"accessible {found} message(s); {len(stale)} stale")
+
+        ordered = sorted(stale)
+        if not ordered:
+            log("nothing stale to delete")
+            return 0
+        if args.dry_run:
+            log(f"would delete {len(ordered)} message(s): {ordered}")
+            return 0
+        for start in range(0, len(ordered), 100):
+            chunk = ordered[start : start + 100]
+            await clients[0].delete_messages(entities[0], chunk)
+            total += len(chunk)
         log(f"prune finished; deleted {total} message(s)")
         return 0
     except SystemExit:
