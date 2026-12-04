@@ -1179,21 +1179,49 @@ async def cmd_prune(args):
             clients.append(client)
         for bot_index, client in enumerate(clients):
             stale = []
-            async for message in client.iter_messages(entities[bot_index], limit=args.scan):
-                text = (message.message or "").strip()
-                name = ""
-                if message.document:
-                    for attr in message.document.attributes:
-                        if hasattr(attr, "file_name"):
-                            name = attr.file_name or ""
-                            break
-                looks_dsh = text.startswith("dsh-state") or text.startswith(
-                    "dsh speed test"
-                ) or text.startswith("dsh multi speed") or name.startswith(
-                    "home-"
-                ) or name.startswith("work-") or name.startswith("dsh-speed-") or name.startswith("dsh-multi-") or name.startswith("dsh-telegram-")
-                if looks_dsh and message.id not in keep_ids:
-                    stale.append(message.id)
+            ids = list(range(1, args.scan + 1))
+            log(f"bot[{bot_index}]: probing message ids 1..{args.scan}")
+            found = 0
+            for start in range(0, len(ids), 100):
+                chunk = ids[start : start + 100]
+                try:
+                    batch = await asyncio.wait_for(
+                        client.get_messages(entities[bot_index], ids=chunk),
+                        timeout=args.timeout,
+                    )
+                except asyncio.TimeoutError:
+                    log(f"bot[{bot_index}]: probe timed out at id {chunk[0]}")
+                    continue
+                except Exception as exc:
+                    log(
+                        f"bot[{bot_index}]: probe failed at id {chunk[0]} "
+                        f"({type(exc).__name__}: {exc})"
+                    )
+                    continue
+                for message in batch or []:
+                    if message is None:
+                        continue
+                    found += 1
+                    text = (message.message or "").strip()
+                    name = ""
+                    if message.document:
+                        for attr in message.document.attributes:
+                            if hasattr(attr, "file_name"):
+                                name = attr.file_name or ""
+                                break
+                    looks_dsh = (
+                        text.startswith("dsh-state")
+                        or text.startswith("dsh speed test")
+                        or text.startswith("dsh multi speed")
+                        or name.startswith("home-")
+                        or name.startswith("work-")
+                        or name.startswith("dsh-speed-")
+                        or name.startswith("dsh-multi-")
+                        or name.startswith("dsh-telegram-")
+                    )
+                    if looks_dsh and message.id not in keep_ids:
+                        stale.append(message.id)
+            log(f"bot[{bot_index}]: accessible {found} message(s)")
             if not stale:
                 log(f"bot[{bot_index}]: nothing stale")
                 continue
@@ -1293,6 +1321,7 @@ def build_parser():
     prune = sub.add_parser("prune")
     prune.add_argument("--state", required=True)
     prune.add_argument("--scan", type=int, default=200)
+    prune.add_argument("--timeout", type=float, default=45.0)
     prune.add_argument("--dry-run", action="store_true")
 
     return parser
