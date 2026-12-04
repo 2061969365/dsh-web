@@ -1153,6 +1153,76 @@ async def cmd_cleanup(args):
                 pass
 
 
+async def cmd_prune(args):
+    state = load_json(args.state)
+    backups = state.get("backups", []) if isinstance(state, dict) else []
+    keep_ids = set()
+    for entry in backups:
+        if entry.get("manifest_message_id"):
+            keep_ids.add(entry["manifest_message_id"])
+        for item in entry.get("files", []):
+            if item.get("message_id"):
+                keep_ids.add(item["message_id"])
+    log(
+        f"keeping {len(keep_ids)} message(s) from "
+        f"{len(backups)} recorded backup(s)"
+    )
+    tokens = all_bot_tokens()
+    clients = []
+    entities = []
+    total = 0
+    try:
+        for token in tokens:
+            client, _ = make_client(token)
+            await connect(client, token)
+            entities.append(await resolve_entity(client))
+            clients.append(client)
+        for bot_index, client in enumerate(clients):
+            stale = []
+            async for message in client.iter_messages(entities[bot_index], limit=args.scan):
+                text = (message.message or "").strip()
+                name = ""
+                if message.document:
+                    for attr in message.document.attributes:
+                        if hasattr(attr, "file_name"):
+                            name = attr.file_name or ""
+                            break
+                looks_dsh = text.startswith("dsh-state") or text.startswith(
+                    "dsh speed test"
+                ) or text.startswith("dsh multi speed") or name.startswith(
+                    "home-"
+                ) or name.startswith("work-") or name.startswith("dsh-speed-") or name.startswith("dsh-multi-") or name.startswith("dsh-telegram-")
+                if looks_dsh and message.id not in keep_ids:
+                    stale.append(message.id)
+            if not stale:
+                log(f"bot[{bot_index}]: nothing stale")
+                continue
+            if args.dry_run:
+                log(
+                    f"bot[{bot_index}]: would delete {len(stale)} message(s): "
+                    f"{stale}"
+                )
+                continue
+            for start in range(0, len(stale), 100):
+                chunk = stale[start : start + 100]
+                await client.delete_messages(entities[bot_index], chunk)
+                total += len(chunk)
+            log(f"bot[{bot_index}]: deleted {len(stale)} stale message(s)")
+        log(f"prune finished; deleted {total} message(s)")
+        return 0
+    except SystemExit:
+        raise
+    except Exception as exc:
+        log(f"prune failed: {type(exc).__name__}: {exc}")
+        return 2
+    finally:
+        for client in clients:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--debug", action="store_true")
@@ -1220,6 +1290,11 @@ def build_parser():
     cleanup = sub.add_parser("cleanup")
     cleanup.add_argument("--state", required=True)
 
+    prune = sub.add_parser("prune")
+    prune.add_argument("--state", required=True)
+    prune.add_argument("--scan", type=int, default=200)
+    prune.add_argument("--dry-run", action="store_true")
+
     return parser
 
 
@@ -1244,6 +1319,7 @@ def main():
         "send-test": cmd_send_test,
         "fetch": cmd_fetch,
         "cleanup": cmd_cleanup,
+        "prune": cmd_prune,
     }
     try:
         return asyncio.run(commands[args.command](args))

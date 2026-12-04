@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "probe, bots, diag, chat-id, send_test, resolve, snapshot, speed, multi, fetch, or compare"
+        description: "probe, bots, diag, chat-id, send_test, resolve, snapshot, speed, multi, fetch, prune, or compare"
         required: true
         default: probe
         type: choice
@@ -19,6 +19,7 @@ on:
           - speed
           - multi
           - fetch
+          - prune
           - compare
       invite:
         description: "Invite hash or t.me/+ link (resolve mode)"
@@ -28,6 +29,10 @@ on:
         description: "Parallel MTProto connections for snapshot/speed (1-32)"
         required: false
         default: "4"
+      dry_run:
+        description: "prune: only list stale messages (true/false)"
+        required: false
+        default: "true"
 
 permissions:
   contents: read
@@ -56,7 +61,8 @@ jobs:
         env:
           MODE: ${{ inputs.mode }}
           INVITE: ${{ inputs.invite }}
-          WORKERS: ${{ inputs.workers || '8' }}
+          WORKERS: ${{ inputs.workers || '4' }}
+          DRY_RUN: ${{ inputs.dry_run || 'true' }}
           STATE_REPO: ${{ vars.STATE_REPO }}
           STATE_REPO_TOKEN: ${{ secrets.STATE_REPO_TOKEN }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
@@ -165,6 +171,17 @@ jobs:
               awk -v b="$total" -v n=$((end - start)) -v c="$count" \
                 'BEGIN{printf "telegram fetch: %d files, %.1f MiB in %.1f s = %.2f MiB/s\n", c, b/1048576, n/1e9, b/1048576/(n/1e9)}'
               rm -rf "$dir"
+              ;;
+            prune)
+              : "${STATE_REPO:?STATE_REPO is required}"
+              : "${STATE_REPO_TOKEN:?STATE_REPO_TOKEN is required}"
+              export GH_TOKEN="$STATE_REPO_TOKEN"
+              dir="$RUNNER_TEMP/prune"
+              mkdir -p "$dir"
+              gh api -H "Accept: application/vnd.github.raw" \
+                "repos/$STATE_REPO/contents/runtime/telegram.json?ref=state" > "$dir/telegram.json"
+              "$PY" dsh-actions/telegram-backup.py prune \
+                --state "$dir/telegram.json" --scan 200 $([ "${DRY_RUN:-false}" = "true" ] && echo --dry-run)
               ;;
             compare)
               : "${STATE_REPO:?STATE_REPO is required}"
