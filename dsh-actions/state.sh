@@ -1049,101 +1049,93 @@ prune_attachments() {
   local max_age_days=$ATTACHMENT_MAX_AGE_DAYS max_mb=$ATTACHMENT_MAX_MB
   case $max_age_days in ''|*[!0-9]*) max_age_days=45 ;; esac
   case $max_mb in ''|*[!0-9]*) max_mb=4096 ;; esac
-  local now cutoff tmp_list deleted=0 freed=0
+  local now cutoff
   now=$(now_epoch)
   cutoff=$(( now - max_age_days * 86400 ))
-  tmp_list=$(mktemp "$RUN_DIR/attachments-prune.XXXXXX") || return 1
 
-  local -a blobs=()
-  local f
-  while IFS= read -r -d '' f; do
-    blobs+=("$f")
-  done < <(
-    find "$root/objects" "$root/file-objects" -type f -print0 2>/dev/null
-  )
-  if [ ${#blobs[@]} -eq 0 ]; then
-    rm -f -- "$tmp_list"
+  local listing counts
+  listing=$(mktemp "$RUN_DIR/attachments-prune.XXXXXX") || return 1
+  counts=$(mktemp "$RUN_DIR/attachments-count.XXXXXX") || { rm -f -- "$listing"; return 1; }
+
+  # One filesystem walk. Dedupe by inode because files/<xx>/<sha>/<name> is a
+  # hardlink to file-objects/<xx>/<sha> and must not be counted twice.
+  find "$root/objects" "$root/file-objects" -type f -printf '%i\t%T@\t%s\t%p\n' \
+    > "$listing" 2>/dev/null || true
+
+  local blobs total_mb
+  blobs=$(awk -F'\t' '!seen[$1]++ {n++} END {print n+0}' "$listing")
+  total_mb=$(awk -F'\t' '!seen[$1]++ {b += $3} END {printf "%d", (b + 1048575) / 1048576}' "$listing")
+  log "attachment prune: ${blobs} blob(s), ${total_mb}MB total, keeping last ${max_age_days}d and <= ${max_mb}MB"
+
+  if [ "$blobs" -eq 0 ]; then
+    rm -f -- "$listing" "$counts"
     log "attachment prune: nothing to scan"
     return 0
   fi
 
-  local total_mb=0 mtime bytes sha
-  for f in "${blobs[@]}"; do
-    mtime=$(stat -c %Y -- "$f" 2>/dev/null || printf '0')
-    case $mtime in ''|*[!0-9]*) mtime=0 ;; esac
-    bytes=$(stat -c %s -- "$f" 2>/dev/null || printf '0')
-    case $bytes in ''|*[!0-9]*) bytes=0 ;; esac
-    total_mb=$(( total_mb + (bytes + 1048575) / 1048576 ))
-    printf '%s\t%s\t%s\n' "$mtime" "$bytes" "$f" >> "$tmp_list"
-  done
+  # Oldest first, deduped by inode: <mtime> <bytes> <path>
+  awk -F'\t' '!seen[$1]++ {printf "%s\t%s\t%s\n", $2, $3, $4}' "$listing" \
+    | sort -t$'\t' -k1,1n > "$counts"
+  rm -f -- "$listing"
 
-  log "attachment prune: ${#blobs[@]} blob(s), ${total_mb}MB total, keeping last ${max_age_days}d and <= ${max_mb}MB"
+  awk -F'\t' -v cutoff="$cutoff" -v maxmb="$max_mb" '
+    { ts[int($1)] = 0 }
+    { mtime[NR]=$1; bytes[NR]=$2; path[NR]=$3; keep[NR]=0
+      if ($1 < cutoff) keep[NR]=1 }
+    END {
+      for (i = 1; i <= NR; i++) total += bytes[i]
+      total = int((total + 1048575) / 1048576)
+      for (i = 1; i <= NR && total > maxmb; i++) {
+        if (keep[i]) continue
+        keep[i] = 1
+        total -= int((bytes[i] + 1048575) / 1048576)
+      }
+      for (i = 1; i <= NR; i++) if (keep[i]) print path[i]
+    }' "$counts" > "$counts.doomed" 2>/dev/null || true
+  rm -f -- "$counts"
 
-  local -a doomed=()
-  local line
-  while IFS=$'\t' read -r mtime bytes f; do
-    if [ "$mtime" -lt "$cutoff" ]; then
-      doomed+=("$f")
-    fi
-  done < "$tmp_list"
-
-  if [ "$total_mb" -gt "$max_mb" ]; then
-    local -a by_age=()
-    mapfile -t by_age < <(sort -t$'\t' -k1,1n "$tmp_list" | cut -f3)
-    local idx=0
-    while [ "$total_mb" -gt "$max_mb" ] && [ "$idx" -lt "${#by_age[@]}" ]; do
-      f=${by_age[$idx]}
-      idx=$((idx + 1))
-      case " ${doomed[*]} " in *" $f "*) continue ;; esac
-      bytes=$(stat -c %s -- "$f" 2>/dev/null || printf '0')
-      case $bytes in ''|*[!0-9]*) bytes=0 ;; esac
-      doomed+=("$f")
-      total_mb=$(( total_mb - (bytes + 1048575) / 1048576 ))
-    done
+  local doomed_count=0
+  if [ -f "$counts.doomed" ]; then
+    doomed_count=$(wc -l < "$counts.doomed" 2>/dev/null || printf '0')
   fi
+  case $doomed_count in ''|*[!0-9]*) doomed_count=0 ;; esac
 
-  rm -f -- "$tmp_list"
-  if [ ${#doomed[@]} -eq 0 ]; then
+  if [ "$doomed_count" -eq 0 ]; then
+    rm -f -- "$counts.doomed"
     log "attachment prune: nothing to delete"
     return 0
   fi
 
-  local parent
-  local dry=${ATTACHMENT_PRUNE_DRY_RUN:-false}
-  if [ "$dry" = true ]; then
-    local worst
-    for f in "${doomed[@]}"; do
-      bytes=$(stat -c %s -- "$f" 2>/dev/null || printf '0')
-      case $bytes in ''|*[!0-9]*) bytes=0 ;; esac
-      freed=$((freed + bytes))
-    done
-    log "attachment prune (dry run): would delete ${#doomed[@]} blob(s), freeing $(( freed / 1048576 ))MB"
+  local freed=0 sha rel
+  freed=$(while IFS= read -r f; do
+    stat -c %s -- "$f" 2>/dev/null || printf '0\n'
+  done < "$counts.doomed" | awk '{b += $1} END {printf "%d", b}')
+
+  if [ "${ATTACHMENT_PRUNE_DRY_RUN:-false}" = true ]; then
+    log "attachment prune (dry run): would delete ${doomed_count} blob(s), freeing $(( freed / 1048576 ))MB"
+    rm -f -- "$counts.doomed"
     return 0
   fi
-  for f in "${doomed[@]}"; do
-    bytes=$(stat -c %s -- "$f" 2>/dev/null || printf '0')
-    case $bytes in ''|*[!0-9]*) bytes=0 ;; esac
-    if rm -f -- "$f" 2>/dev/null; then
-      deleted=$((deleted + 1))
-      freed=$((freed + bytes))
-      case $f in
-        */file-objects/*)
-          sha=${f##*/}
-          [ ${#sha} -ge 2 ] || continue
-          rm -rf -- "$root/files/${sha:0:2}/$sha" 2>/dev/null || true
-          parent=$root/file-objects/${sha:0:2}
-          rmdir -- "$parent" 2>/dev/null || true
-          ;;
-        */objects/*)
-          sha=${f##*/}
-          [ ${#sha} -ge 2 ] || continue
-          parent=$root/objects/${sha:0:2}
-          rmdir -- "$parent" 2>/dev/null || true
-          ;;
-      esac
+
+  while IFS= read -r f; do
+    sha=${f##*/}
+    if ! rm -f -- "$f" 2>/dev/null; then
+      continue
     fi
-  done
-  log "attachment prune: deleted ${deleted} blob(s), freed $(( freed / 1048576 ))MB"
+    [ ${#sha} -ge 2 ] || continue
+    case $f in
+      */file-objects/*)
+        rm -rf -- "$root/files/${sha:0:2}/$sha" 2>/dev/null || true
+        rmdir -- "$root/file-objects/${sha:0:2}" 2>/dev/null || true
+        ;;
+      */objects/*)
+        rmdir -- "$root/objects/${sha:0:2}" 2>/dev/null || true
+        ;;
+    esac
+  done < "$counts.doomed"
+  rm -f -- "$counts.doomed"
+
+  log "attachment prune: deleted ${doomed_count} blob(s), freed $(( freed / 1048576 ))MB"
   return 0
 }
 
