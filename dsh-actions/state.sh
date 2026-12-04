@@ -28,6 +28,9 @@ SESSION_ARCHIVE_ENABLED=${SESSION_ARCHIVE_ENABLED:-false}
 SESSION_HOT_MAX=${SESSION_HOT_MAX:-50}
 SESSION_HOT_DAYS=${SESSION_HOT_DAYS:-30}
 SESSION_ARCHIVE_MIN_AGE_SEC=${SESSION_ARCHIVE_MIN_AGE_SEC:-60}
+ATTACHMENT_PRUNE_ENABLED=${ATTACHMENT_PRUNE_ENABLED:-true}
+ATTACHMENT_MAX_AGE_DAYS=${ATTACHMENT_MAX_AGE_DAYS:-45}
+ATTACHMENT_MAX_MB=${ATTACHMENT_MAX_MB:-4096}
 TELEGRAM_BACKUP_ENABLED=${TELEGRAM_BACKUP_ENABLED:-false}
 TELEGRAM_BACKUP_INTERVAL_MIN=${TELEGRAM_BACKUP_INTERVAL_MIN:-120}
 TELEGRAM_BACKUP_KEEP=${TELEGRAM_BACKUP_KEEP:-2}
@@ -1038,6 +1041,100 @@ archive_cold_sessions() {
   return 0
 }
 
+prune_attachments() {
+  [ "$ATTACHMENT_PRUNE_ENABLED" = true ] || return 0
+  local root="$DSH_HOME/attachments/v1"
+  [ -d "$root" ] || return 0
+  local max_age_days=$ATTACHMENT_MAX_AGE_DAYS max_mb=$ATTACHMENT_MAX_MB
+  case $max_age_days in ''|*[!0-9]*) max_age_days=45 ;; esac
+  case $max_mb in ''|*[!0-9]*) max_mb=4096 ;; esac
+  local now cutoff tmp_list deleted=0 freed=0
+  now=$(now_epoch)
+  cutoff=$(( now - max_age_days * 86400 ))
+  tmp_list=$(mktemp "$RUN_DIR/attachments-prune.XXXXXX") || return 1
+
+  local -a blobs=()
+  local f
+  while IFS= read -r -d '' f; do
+    blobs+=("$f")
+  done < <(
+    find "$root/objects" "$root/file-objects" -type f -print0 2>/dev/null
+  )
+  if [ ${#blobs[@]} -eq 0 ]; then
+    rm -f -- "$tmp_list"
+    log "attachment prune: nothing to scan"
+    return 0
+  fi
+
+  local total_mb=0 mtime bytes sha
+  for f in "${blobs[@]}"; do
+    mtime=$(stat -c %Y -- "$f" 2>/dev/null || printf '0')
+    case $mtime in ''|*[!0-9]*) mtime=0 ;; esac
+    bytes=$(stat -c %s -- "$f" 2>/dev/null || printf '0')
+    case $bytes in ''|*[!0-9]*) bytes=0 ;; esac
+    total_mb=$(( total_mb + (bytes + 1048575) / 1048576 ))
+    printf '%s\t%s\t%s\n' "$mtime" "$bytes" "$f" >> "$tmp_list"
+  done
+
+  log "attachment prune: ${#blobs[@]} blob(s), ${total_mb}MB total, keeping last ${max_age_days}d and <= ${max_mb}MB"
+
+  local -a doomed=()
+  local line
+  while IFS=$'\t' read -r mtime bytes f; do
+    if [ "$mtime" -lt "$cutoff" ]; then
+      doomed+=("$f")
+    fi
+  done < "$tmp_list"
+
+  if [ "$total_mb" -gt "$max_mb" ]; then
+    local -a by_age=()
+    mapfile -t by_age < <(sort -t$'\t' -k1,1n "$tmp_list" | cut -f3)
+    local idx=0
+    while [ "$total_mb" -gt "$max_mb" ] && [ "$idx" -lt "${#by_age[@]}" ]; do
+      f=${by_age[$idx]}
+      idx=$((idx + 1))
+      case " ${doomed[*]} " in *" $f "*) continue ;; esac
+      bytes=$(stat -c %s -- "$f" 2>/dev/null || printf '0')
+      case $bytes in ''|*[!0-9]*) bytes=0 ;; esac
+      doomed+=("$f")
+      total_mb=$(( total_mb - (bytes + 1048575) / 1048576 ))
+    done
+  fi
+
+  rm -f -- "$tmp_list"
+  if [ ${#doomed[@]} -eq 0 ]; then
+    log "attachment prune: nothing to delete"
+    return 0
+  fi
+
+  local parent
+  for f in "${doomed[@]}"; do
+    bytes=$(stat -c %s -- "$f" 2>/dev/null || printf '0')
+    case $bytes in ''|*[!0-9]*) bytes=0 ;; esac
+    if rm -f -- "$f" 2>/dev/null; then
+      deleted=$((deleted + 1))
+      freed=$((freed + bytes))
+      case $f in
+        */file-objects/*)
+          sha=${f##*/}
+          [ ${#sha} -ge 2 ] || continue
+          rm -rf -- "$root/files/${sha:0:2}/$sha" 2>/dev/null || true
+          parent=$root/file-objects/${sha:0:2}
+          rmdir -- "$parent" 2>/dev/null || true
+          ;;
+        */objects/*)
+          sha=${f##*/}
+          [ ${#sha} -ge 2 ] || continue
+          parent=$root/objects/${sha:0:2}
+          rmdir -- "$parent" 2>/dev/null || true
+          ;;
+      esac
+    fi
+  done
+  log "attachment prune: deleted ${deleted} blob(s), freed $(( freed / 1048576 ))MB"
+  return 0
+}
+
 write_gitleaks_config() {
   cat > "$GITLEAKS_CONFIG" <<'GITLEAKS_EOF'
 title = "dsh-state"
@@ -1348,6 +1445,7 @@ cmd_save() {
   if [ "$DSH_PERSIST_CREDENTIALS" = true ]; then
     cred_args+=(--include=.credentials.yaml)
   fi
+  prune_attachments || warn "attachment prune failed; continuing"
   local rs_rc=0
   rsync -a "${cred_args[@]}" --exclude-from="$EXCLUDES" "$DSH_HOME/" "$STAGE_DIR/home/" || rs_rc=$?
   if [ "$rs_rc" -eq 24 ]; then
