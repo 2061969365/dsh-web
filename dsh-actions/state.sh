@@ -67,6 +67,7 @@ Commands:
   init                 clone control branch, verify private repo/lock, restore snapshot, write lock
   publish-url [url]    store runtime/url.txt (0600); with no url read $RUN_DIR/url.txt
   save [--final]       stage home/work, scan, tar+split+upload, update pointers, commit and clean
+  prune-attachments    delete old/oversized attachment blobs (dry run with --dry-run)
   should-stop          exit 0 when DSH_STOP equals GITHUB_RUN_ID or "all"
   release-lock         remove runtime/lock.json and commit
   status               print compact JSON status
@@ -1108,6 +1109,17 @@ prune_attachments() {
   fi
 
   local parent
+  local dry=${ATTACHMENT_PRUNE_DRY_RUN:-false}
+  if [ "$dry" = true ]; then
+    local worst
+    for f in "${doomed[@]}"; do
+      bytes=$(stat -c %s -- "$f" 2>/dev/null || printf '0')
+      case $bytes in ''|*[!0-9]*) bytes=0 ;; esac
+      freed=$((freed + bytes))
+    done
+    log "attachment prune (dry run): would delete ${#doomed[@]} blob(s), freeing $(( freed / 1048576 ))MB"
+    return 0
+  fi
   for f in "${doomed[@]}"; do
     bytes=$(stat -c %s -- "$f" 2>/dev/null || printf '0')
     case $bytes in ''|*[!0-9]*) bytes=0 ;; esac
@@ -1666,6 +1678,21 @@ cmd_release_lock() {
   log "state lock released"
 }
 
+cmd_prune_attachments() {
+  local dry=false
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --dry-run) dry=true ;;
+      *) usage >&2; exit 64 ;;
+    esac
+    shift
+  done
+  if [ "$dry" = true ]; then
+    ATTACHMENT_PRUNE_DRY_RUN=true
+  fi
+  prune_attachments
+}
+
 cmd_status() {
   need_cmd jq
   local snap=null prev=null last=null raw=null telegram=null
@@ -1752,6 +1779,7 @@ case $cmd in
   init) cmd_init "$@" ;;
   publish-url) cmd_publish_url "$@" ;;
   save) cmd_save "$@" ;;
+  prune-attachments) cmd_prune_attachments "$@" ;;
   should-stop) cmd_should_stop "$@" ;;
   release-lock) cmd_release_lock "$@" ;;
   status) cmd_status "$@" ;;
