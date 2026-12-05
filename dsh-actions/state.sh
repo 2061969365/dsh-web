@@ -35,6 +35,8 @@ TELEGRAM_BACKUP_ENABLED=${TELEGRAM_BACKUP_ENABLED:-false}
 TELEGRAM_BACKUP_INTERVAL_MIN=${TELEGRAM_BACKUP_INTERVAL_MIN:-120}
 TELEGRAM_BACKUP_KEEP=${TELEGRAM_BACKUP_KEEP:-2}
 TELEGRAM_BACKUP_WORKERS=${TELEGRAM_BACKUP_WORKERS:-4}
+TELEGRAM_BACKUP_FINAL_ENABLED=${TELEGRAM_BACKUP_FINAL_ENABLED:-true}
+TELEGRAM_BACKUP_FINAL_TIMEOUT_SEC=${TELEGRAM_BACKUP_FINAL_TIMEOUT_SEC:-180}
 TELEGRAM_PYTHON=${TELEGRAM_PYTHON:-python3}
 
 STATE_TAG=dsh-state
@@ -1187,25 +1189,34 @@ telegram_backup_due() {
   [ "$TELEGRAM_BACKUP_ENABLED" = true ] || return 1
   [ -f "$snapshot_file" ] || { warn "telegram: snapshot file missing"; return 1; }
   if [ "$final" = true ]; then
-    return 1
-  fi
-  if [ -n "${DSH_DEADLINE_EPOCH:-}" ]; then
-    case $DSH_DEADLINE_EPOCH in
-      ''|*[!0-9]*) ;;
-      *)
-        now=$(now_epoch)
-        if [ $((now + 2700)) -ge "$DSH_DEADLINE_EPOCH" ]; then
-          warn "telegram: skipping backup within 45 min of the runtime deadline"
-          return 1
-        fi
-        ;;
-    esac
+    # The final save runs at shutdown, so the deadline window would always
+    # skip it; only the "same snapshot already uploaded" guard applies.
+    [ "$TELEGRAM_BACKUP_FINAL_ENABLED" = true ] || {
+      log "telegram: final backup disabled (TELEGRAM_BACKUP_FINAL_ENABLED=false)"
+      return 1
+    }
+  else
+    if [ -n "${DSH_DEADLINE_EPOCH:-}" ]; then
+      case $DSH_DEADLINE_EPOCH in
+        ''|*[!0-9]*) ;;
+        *)
+          now=$(now_epoch)
+          if [ $((now + 2700)) -ge "$DSH_DEADLINE_EPOCH" ]; then
+            warn "telegram: skipping backup within 45 min of the runtime deadline"
+            return 1
+          fi
+          ;;
+      esac
+    fi
   fi
   [ -f "$TELEGRAM_STATE_FILE" ] || return 0
   sid=$(jq -r '.id // empty' "$snapshot_file" 2>/dev/null || true)
   last=$(jq -r '.backups[0].snapshot_id // empty' "$TELEGRAM_STATE_FILE" 2>/dev/null || true)
   if [ -n "$sid" ] && [ "$sid" = "$last" ]; then
     return 1
+  fi
+  if [ "$final" = true ]; then
+    return 0
   fi
   last=$(jq -r '.backups[0].uploaded_at // empty' "$TELEGRAM_STATE_FILE" 2>/dev/null || true)
   if [ -z "$last" ]; then
@@ -1237,15 +1248,22 @@ maybe_telegram_backup() {
   if [ "$final" = true ]; then
     args+=(--final)
   fi
-  local p rc=0 sid
+  local p rc=0 sid limit=2700
   sid=$(jq -r '.id // "unknown"' "$snapshot_file" 2>/dev/null || printf 'unknown')
   for p in "$@"; do
     args+=(--part "$p")
   done
-  log "telegram backup: uploading $# part(s) for ${sid}"
-  timeout 2700 "$TELEGRAM_PYTHON" "$SCRIPT_DIR/telegram-backup.py" "${args[@]}" >>"$TELEGRAM_LOG" 2>&1 || rc=$?
+  if [ "$final" = true ]; then
+    limit=$TELEGRAM_BACKUP_FINAL_TIMEOUT_SEC
+    case $limit in ''|*[!0-9]*) limit=180 ;; esac
+    [ "$limit" -ge 30 ] || limit=30
+  fi
+  log "telegram backup: uploading $# part(s) for ${sid} (timeout ${limit}s)"
+  timeout "$limit" "$TELEGRAM_PYTHON" "$SCRIPT_DIR/telegram-backup.py" "${args[@]}" >>"$TELEGRAM_LOG" 2>&1 || rc=$?
   if [ "$rc" -eq 0 ]; then
     log "telegram backup complete for ${sid}"
+  elif [ "$final" = true ]; then
+    warn "telegram final backup did not finish (rc=${rc}, limit ${limit}s); the release snapshot stays authoritative"
   else
     warn "telegram backup failed (rc=$rc); state save continues; see $TELEGRAM_LOG"
   fi
@@ -1592,7 +1610,7 @@ cmd_save() {
     rm -f -- "$RUNTIME_DIR/sessions-index.json" 2>/dev/null || true
   fi
   commit_control "state: save snapshot $snapshot_id (raw ${raw_mb}MB)"
-  if [ "$TELEGRAM_BACKUP_ENABLED" = true ] && [ "$final" != true ]; then
+  if [ "$TELEGRAM_BACKUP_ENABLED" = true ]; then
     if (umask 077; printf '%s\n' "$snapshot_json" > "$RUN_DIR/telegram-snapshot.json"); then
       maybe_telegram_backup "$final" "$RUN_DIR/telegram-snapshot.json" "${all_parts[@]}"
       commit_control "state: telegram backup $snapshot_id"
