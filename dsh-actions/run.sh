@@ -703,9 +703,9 @@ cleanup() {
   if [[ -f "$STATE_SH" ]]; then
     log "final state save"
     FINAL_SAVE_RC=0
-    # The wrapper gives run.sh 345 min and the deadline fires at 330 min, so
-    # stop-grace (<=150s) plus final save plus release-lock must fit in ~900s.
-    state_call --timeout 660 save --final || FINAL_SAVE_RC=$?
+    # Wrapper grants 345 min; the deadline fires at 330 min, so stop-grace
+    # (<=150s) + final save + release-lock must fit in the remaining 900s.
+    state_call --timeout 600 save --final || FINAL_SAVE_RC=$?
     if (( FINAL_SAVE_RC != 0 )); then
       warn "final state save failed (rc=$FINAL_SAVE_RC); see $STATE_LOG"
     fi
