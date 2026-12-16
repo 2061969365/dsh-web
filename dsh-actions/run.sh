@@ -338,20 +338,39 @@ start_cloudflared() {
   return 0
 }
 
-drop_mutable_tarball_deps() {
-  local pkg="$DSH_HOME/profiles/web/package.json" name tmp
+ensure_purge_plugin() {
+  local pkg="$DSH_HOME/profiles/web/package.json" cur tag url token tmp
+  local owner=kingcharleslzy-ai repo=dsh-purge asset=dsh-purge-community.tgz
   [ -f "$pkg" ] || return 0
   command -v jq >/dev/null 2>&1 || return 0
-  for name in $(jq -r '.dependencies // {} | to_entries[] | select(.value | test("/releases/latest/download/")) | .key' "$pkg" 2>/dev/null || true); do
-    warn "dropping mutable tarball dependency $name: its /releases/latest/ URL cannot stay integrity-pinned"
-    tmp="$pkg.tmp"
-    if jq --arg n "$name" 'del(.dependencies[$n])' "$pkg" >"$tmp" 2>/dev/null && mv -f -- "$tmp" "$pkg"; then
-      log "dropped $name from the profile"
-    else
-      warn "could not drop $name from the profile"
-      rm -f -- "$tmp"
-    fi
-  done
+  command -v curl >/dev/null 2>&1 || return 0
+  cur=$(jq -r '.dependencies["dsh-purge-community"] // empty' "$pkg" 2>/dev/null || true)
+  token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+  if [ -n "$token" ]; then
+    tag=$(curl -fsSL --max-time 20 -H "Authorization: Bearer $token" \
+      "https://api.github.com/repos/$owner/$repo/releases/latest" 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null || true)
+  else
+    tag=$(curl -fsSL --max-time 20 \
+      "https://api.github.com/repos/$owner/$repo/releases/latest" 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null || true)
+  fi
+  case $tag in
+    ''|null|*[!0-9A-Za-z._-]*)
+      warn "cannot resolve the latest dsh-purge-community release; keeping ${cur:-uninstalled}"
+      return 0
+      ;;
+  esac
+  url="https://github.com/$owner/$repo/releases/download/$tag/$asset"
+  if [ "$cur" = "$url" ]; then
+    return 0
+  fi
+  log "pinning dsh-purge-community to the latest release $tag"
+  tmp="$pkg.tmp"
+  if jq --arg u "$url" '.dependencies["dsh-purge-community"]=$u' "$pkg" >"$tmp" 2>/dev/null && mv -f -- "$tmp" "$pkg"; then
+    log "dsh-purge-community -> $url"
+  else
+    warn "could not update dsh-purge-community in the profile"
+    rm -f -- "$tmp"
+  fi
   return 0
 }
 
@@ -360,7 +379,7 @@ upgrade_profile_plugins() {
   local pkg="$DSH_HOME/profiles/web/package.json"
   [ -f "$pkg" ] || return 0
   command -v pnpm >/dev/null 2>&1 || { warn "pnpm is not installed; skipping profile plugin auto-upgrade"; return 0; }
-  drop_mutable_tarball_deps
+  ensure_purge_plugin
   log "auto-upgrading profile plugins to their latest versions"
   if env -u STATE_REPO_TOKEN -u CF_TUNNEL_TOKEN -u GH_TOKEN -u GITHUB_TOKEN \
          -u DEEPSEEK_API_KEY -u DEEP_API_KEY -u DSH_NOTIFY_WEBHOOK -u DSH_WEB_PASSWORD \
