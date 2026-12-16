@@ -338,11 +338,29 @@ start_cloudflared() {
   return 0
 }
 
+drop_mutable_tarball_deps() {
+  local pkg="$DSH_HOME/profiles/web/package.json" name tmp
+  [ -f "$pkg" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  for name in $(jq -r '.dependencies // {} | to_entries[] | select(.value | test("/releases/latest/download/")) | .key' "$pkg" 2>/dev/null || true); do
+    warn "dropping mutable tarball dependency $name: its /releases/latest/ URL cannot stay integrity-pinned"
+    tmp="$pkg.tmp"
+    if jq --arg n "$name" 'del(.dependencies[$n])' "$pkg" >"$tmp" 2>/dev/null && mv -f -- "$tmp" "$pkg"; then
+      log "dropped $name from the profile"
+    else
+      warn "could not drop $name from the profile"
+      rm -f -- "$tmp"
+    fi
+  done
+  return 0
+}
+
 upgrade_profile_plugins() {
   [ "$AUTO_UPGRADE" = true ] || return 0
   local pkg="$DSH_HOME/profiles/web/package.json"
   [ -f "$pkg" ] || return 0
   command -v pnpm >/dev/null 2>&1 || { warn "pnpm is not installed; skipping profile plugin auto-upgrade"; return 0; }
+  drop_mutable_tarball_deps
   log "auto-upgrading profile plugins to their latest versions"
   if env -u STATE_REPO_TOKEN -u CF_TUNNEL_TOKEN -u GH_TOKEN -u GITHUB_TOKEN \
          -u DEEPSEEK_API_KEY -u DEEP_API_KEY -u DSH_NOTIFY_WEBHOOK -u DSH_WEB_PASSWORD \
@@ -350,6 +368,7 @@ upgrade_profile_plugins() {
     log "profile plugins auto-upgraded"
   else
     warn "profile plugin auto-upgrade failed; keeping the installed versions"
+    tail -n 30 "$DSH_LOG" 2>/dev/null | sed 's/^/  | /' >&2 || true
   fi
   return 0
 }
