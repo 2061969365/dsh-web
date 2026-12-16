@@ -56,6 +56,13 @@ case "$AUTO_RESTART" in
   *) warn "ignoring invalid DSH_AUTO_RESTART value"; AUTO_RESTART=false ;;
 esac
 
+AUTO_UPGRADE="${DSH_AUTO_UPGRADE:-false}"
+case "$AUTO_UPGRADE" in
+  true|TRUE|1|yes|YES) AUTO_UPGRADE=true ;;
+  false|FALSE|0|no|NO|'') AUTO_UPGRADE=false ;;
+  *) warn "ignoring invalid DSH_AUTO_UPGRADE value"; AUTO_UPGRADE=false ;;
+esac
+
 RESTARTS_LEFT="${DSH_RESTARTS_LEFT:-0}"
 if [[ ! "$RESTARTS_LEFT" =~ ^[0-9]+$ ]] || (( ${#RESTARTS_LEFT} > 6 )); then
   warn "ignoring invalid DSH_RESTARTS_LEFT value"
@@ -327,6 +334,22 @@ start_cloudflared() {
     CFD_PID=""
     warn "cloudflared exited during startup (rc=$rc); see $CFD_LOG"
     return 1
+  fi
+  return 0
+}
+
+upgrade_profile_plugins() {
+  [ "$AUTO_UPGRADE" = true ] || return 0
+  local pkg="$DSH_HOME/profiles/web/package.json"
+  [ -f "$pkg" ] || return 0
+  command -v pnpm >/dev/null 2>&1 || { warn "pnpm is not installed; skipping profile plugin auto-upgrade"; return 0; }
+  log "auto-upgrading profile plugins to their latest versions"
+  if env -u STATE_REPO_TOKEN -u CF_TUNNEL_TOKEN -u GH_TOKEN -u GITHUB_TOKEN \
+         -u DEEPSEEK_API_KEY -u DEEP_API_KEY -u DSH_NOTIFY_WEBHOOK -u DSH_WEB_PASSWORD \
+         timeout 600 dsh plugin --profile web update --latest >>"$DSH_LOG" 2>&1; then
+    log "profile plugins auto-upgraded"
+  else
+    warn "profile plugin auto-upgrade failed; keeping the installed versions"
   fi
   return 0
 }
@@ -774,6 +797,7 @@ main() {
   prune_subprocess_spill
   prune_stale_tmp
   ensure_session_archive_plugin
+  upgrade_profile_plugins
   restore_profile_plugins
   ensure_pocket_plugin
   prepare_pocket_settings || { STOP_REASON="pocket-config"; EXIT_CODE=1; return 0; }

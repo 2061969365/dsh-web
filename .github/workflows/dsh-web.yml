@@ -33,6 +33,7 @@ env:
   DSH_WORKSPACE: /home/runner/work1
   DSH_PUBLIC_HOST: ${{ vars.DSH_PUBLIC_HOST }}
   DSH_VERSION: ${{ vars.DSH_VERSION }}
+  DSH_AUTO_UPGRADE: ${{ vars.DSH_AUTO_UPGRADE || 'false' }}
   PNPM_VERSION: ${{ vars.PNPM_VERSION || '11.28.5' }}
   STATE_REPO: ${{ vars.STATE_REPO }}
   STATE_BUDGET_MB: ${{ vars.STATE_BUDGET_MB || '5120' }}
@@ -307,12 +308,26 @@ jobs:
           npm install --global --no-fund --no-audit "pnpm@${PNPM_VERSION}"
           pnpm --version
 
-      - name: Install pinned dsh
+      - name: Install dsh (pinned or latest)
         shell: bash
         run: |
           set -euo pipefail
           : "${DSH_VERSION:?DSH_VERSION is required}"
-          npm install --global --no-fund --no-audit "@deepseek-ai/dsh@${DSH_VERSION}"
+          target="$DSH_VERSION"
+          if [ "${DSH_AUTO_UPGRADE:-false}" = "true" ]; then
+            latest="$(npm view @deepseek-ai/dsh dist-tags.latest 2>/dev/null || true)"
+            case "$latest" in
+              ''|*[!0-9A-Za-z.+-]*)
+                echo "::warning::auto-upgrade could not resolve the latest dsh version; using $target"
+                ;;
+              *)
+                target="$latest"
+                echo "auto-upgrade: latest dsh is $latest (pinned $DSH_VERSION)"
+                ;;
+            esac
+          fi
+          npm install --global --no-fund --no-audit "@deepseek-ai/dsh@${target}"
+          echo "DSH_VERSION=$target" >> "$GITHUB_ENV"
           command -v dsh
           dsh --version
 
